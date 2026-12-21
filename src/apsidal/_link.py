@@ -14,6 +14,13 @@ def _strip_gene_version(gid: str) -> str:
     return str(gid).split(".")[0]
 
 
+def _norm_chrom(chrom: Any) -> str:
+    s = str(chrom).strip()
+    if s[:3].lower() == "chr":
+        s = s[3:]
+    return s.upper()
+
+
 def link_genes(
     finemap_result: Any,
     variant_pos: np.ndarray,
@@ -109,10 +116,10 @@ def link_genes(
     log_intaglio = np.zeros((G, p), dtype=np.float64)
     if intaglio_links is not None and len(intaglio_links) > 0:
         idf = intaglio_links if isinstance(intaglio_links, pd.DataFrame) else pd.DataFrame(intaglio_links)
-        chrom_str = None if chrom is None else str(chrom).replace("chr", "")
+        chrom_str = None if chrom is None else _norm_chrom(chrom)
         for row in idf.itertuples(index=False):
             if chrom_str is not None and hasattr(row, "chrom"):
-                rc = str(row.chrom).replace("chr", "")
+                rc = _norm_chrom(row.chrom)
                 if rc != chrom_str:
                     continue
             gn = str(getattr(row, "gene_name", ""))
@@ -143,11 +150,15 @@ def link_genes(
     log_grn = np.zeros(G, dtype=np.float64)
     if nomos_grn is not None:
         if hasattr(nomos_grn, "gene_names") and hasattr(nomos_grn, "weights"):
-            wmat = np.abs(np.asarray(nomos_grn.weights, dtype=np.float64))
-            g_strength = np.max(wmat, axis=0) if wmat.ndim == 2 and wmat.shape[0] > 0 else np.zeros(0)
+            wmat_raw = np.asarray(nomos_grn.weights, dtype=np.float64)
+            if wmat_raw.ndim == 2 and wmat_raw.shape[0] > 0:
+                wmat = np.where(np.isfinite(wmat_raw), np.abs(wmat_raw), 0.0)
+                g_strength = np.max(wmat, axis=0)
+            else:
+                g_strength = np.zeros(0, dtype=np.float64)
             for gn, val in zip(nomos_grn.gene_names, g_strength):
                 gi = name_to_idx.get(str(gn))
-                if gi is not None and math.isfinite(float(val)):
+                if gi is not None and val > 0.0:
                     log_grn[gi] = max(log_grn[gi], math.log1p(float(np.clip(val, 0.0, 1.0))))
         elif isinstance(nomos_grn, pd.DataFrame) and len(nomos_grn) > 0:
             gcol = "target" if "target" in nomos_grn.columns else ("gene_name" if "gene_name" in nomos_grn.columns else None)
@@ -155,8 +166,11 @@ def link_genes(
             if gcol and wcol:
                 for gn, val in zip(nomos_grn[gcol], nomos_grn[wcol]):
                     gi = name_to_idx.get(str(gn))
-                    if gi is not None and math.isfinite(float(val)):
-                        log_grn[gi] = max(log_grn[gi], math.log1p(float(np.clip(abs(float(val)), 0.0, 1.0))))
+                    if gi is None or pd.isna(val):
+                        continue
+                    val_f = float(val)
+                    if math.isfinite(val_f):
+                        log_grn[gi] = max(log_grn[gi], math.log1p(float(np.clip(abs(val_f), 0.0, 1.0))))
 
     # 6. Differential expression / lfsr support (Isocline IsoclineResult or DataFrame)
     log_de = np.zeros(G, dtype=np.float64)
@@ -206,6 +220,8 @@ def link_genes(
     alpha = np.asarray(getattr(finemap_result, "alpha", np.zeros((0, p))), dtype=np.float64)
     for cs_i, cs in enumerate(css):
         idx = np.asarray(cs["indices"], dtype=np.int64)
+        if idx.size == 0:
+            continue
         comp = int(cs.get("component", -1))
         if 0 <= comp < alpha.shape[0]:
             w_j = alpha[comp, idx]

@@ -101,3 +101,66 @@ def test_link_genes_rejects_nonfinite_pip():
     bad_pip[0] = np.nan
     with pytest.raises(ValueError, match="pip"):
         apsidal.link_genes(replace(fm, pip=bad_pip), pos, genes)
+
+
+def test_link_genes_nomos_grn_ignores_nan_inf_and_pd_na():
+    """Non-finite entries in nomos_grn.weights or DataFrame weights must not wipe out finite TF links."""
+    from types import SimpleNamespace
+
+    fm, pos, genes = _fixture()
+    w_clean = np.array([[0.9, 0.0], [0.0, 0.2]], dtype=np.float64)
+    w_dirty = np.array([[0.9, np.inf], [np.nan, 0.2]], dtype=np.float64)
+
+    out_clean = apsidal.link_genes(
+        fm, pos, genes, nomos_grn=SimpleNamespace(gene_names=["G1", "G2"], weights=w_clean),
+    )
+    out_dirty = apsidal.link_genes(
+        fm, pos, genes, nomos_grn=SimpleNamespace(gene_names=["G1", "G2"], weights=w_dirty),
+    )
+    json.dumps(out_dirty, allow_nan=False)
+    assert abs(_by_name(out_dirty)["G1"] - _by_name(out_clean)["G1"]) < 1e-12
+    assert abs(_by_name(out_dirty)["G2"] - _by_name(out_clean)["G2"]) < 1e-12
+
+    df_na = pd.DataFrame({
+        "target": ["G1", "G1", "G2"],
+        "weight": pd.array([0.9, pd.NA, 0.2], dtype="Float64"),
+    })
+    out_df = apsidal.link_genes(fm, pos, genes, nomos_grn=df_na)
+    assert abs(_by_name(out_df)["G1"] - _by_name(out_clean)["G1"]) < 1e-12
+
+
+def test_link_genes_intaglio_chrom_case_insensitive():
+    """Mixed-case chromosome prefixes (Chr1/CHR1/chr1/1, chrX/chrx) match identically."""
+    fm, pos, genes = _fixture()
+    base = _by_name(apsidal.link_genes(fm, pos, genes))
+    ref = _by_name(
+        apsidal.link_genes(
+            fm, pos, genes, chrom="chr1",
+            intaglio_links=pd.DataFrame({
+                "chrom": ["chr1"], "start": [104_000.0], "end": [106_000.0], "gene_name": ["G2"], "p_link": [0.85],
+            }),
+        )
+    )
+    assert ref["G2"] > base["G2"] + 0.01
+
+    for q_chrom, row_chrom in [("chr1", "Chr1"), ("CHR1", "1"), (1, "CHR1"), ("chrX", "chrx")]:
+        got = _by_name(
+            apsidal.link_genes(
+                fm, pos, genes, chrom=q_chrom,
+                intaglio_links=pd.DataFrame({
+                    "chrom": [row_chrom], "start": [104_000.0], "end": [106_000.0], "gene_name": ["G2"], "p_link": [0.85],
+                }),
+            )
+        )
+        assert abs(got["G2"] - ref["G2"]) < 1e-12
+
+
+def test_link_genes_skips_empty_credible_set():
+    """An empty credible set indices array must not raise ZeroDivisionError."""
+    fm, pos, genes = _fixture()
+    fm_with_empty = replace(
+        fm,
+        credible_sets=[{"indices": [], "component": 0}, *list(fm.credible_sets)],
+    )
+    out = apsidal.link_genes(fm_with_empty, pos, genes)
+    assert len(out["cs_attributions"]) == len(fm.credible_sets)
