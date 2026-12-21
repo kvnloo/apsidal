@@ -164,3 +164,24 @@ def test_link_genes_skips_empty_credible_set():
     )
     out = apsidal.link_genes(fm_with_empty, pos, genes)
     assert len(out["cs_attributions"]) == len(fm.credible_sets)
+
+
+def test_link_genes_df_grn_fails_closed_and_chrom_cache_key_isolated():
+    fm, pos, genes = _fixture()
+    base = _by_name(apsidal.link_genes(fm, pos, genes))
+    for bad_w in (["high"], ["0,9"], pd.to_datetime(["2026-01-01"]), [1 + 2j], pd.Series([1 + 2j], dtype=object)):
+        with pytest.raises((ValueError, TypeError)):
+            apsidal.link_genes(fm, pos, genes, nomos_grn=pd.DataFrame({"target": ["G1"], "weight": bad_w}))
+
+    # Mixed True / 1 / NaN / unhashable chrom values must not collide or raise TypeError
+    links = pd.DataFrame({
+        "chrom": [True, 1, float("nan"), ["1"]],
+        "gene_name": ["G2", "G1", "G2", "G2"],
+        "start": [104_000, 104_000, 104_000, 104_000],
+        "end": [106_000, 106_000, 106_000, 106_000],
+        "p_link": [0.9, 0.9, 0.9, 0.9],
+    })
+    out = apsidal.link_genes(fm, pos, genes, chrom="chr1", intaglio_links=links)
+    scores = _by_name(out)
+    assert scores["G1"] > base["G1"]
+    assert scores["G2"] < base["G2"]

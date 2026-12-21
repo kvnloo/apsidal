@@ -121,10 +121,11 @@ def link_genes(
         for row in idf.itertuples(index=False):
             if chrom_str is not None and hasattr(row, "chrom"):
                 raw_c = row.chrom
-                matched = chrom_match.get(raw_c)
+                key = raw_c if isinstance(raw_c, str) else str(raw_c)
+                matched = chrom_match.get(key)
                 if matched is None:
-                    matched = _norm_chrom(raw_c) == chrom_str
-                    chrom_match[raw_c] = matched
+                    matched = _norm_chrom(key) == chrom_str
+                    chrom_match[key] = matched
                 if not matched:
                     continue
             gn = str(getattr(row, "gene_name", ""))
@@ -175,7 +176,13 @@ def link_genes(
             gcol = "target" if "target" in nomos_grn.columns else ("gene_name" if "gene_name" in nomos_grn.columns else None)
             wcol = "weight" if "weight" in nomos_grn.columns else None
             if gcol and wcol:
-                w_arr = pd.to_numeric(nomos_grn[wcol], errors="coerce").to_numpy(dtype=np.float64, na_value=np.nan)
+                w_ser = nomos_grn[wcol]
+                if pd.api.types.is_datetime64_any_dtype(w_ser.dtype) or pd.api.types.is_timedelta64_dtype(w_ser.dtype):
+                    raise TypeError(f"Unsupported non-numeric GRN weight dtype: {w_ser.dtype}")
+                w_num = pd.to_numeric(w_ser, errors="raise")
+                if pd.api.types.is_complex_dtype(w_num.dtype):
+                    raise TypeError(f"Unsupported complex GRN weight dtype: {w_num.dtype}")
+                w_arr = w_num.to_numpy(dtype=np.float64, na_value=np.nan)
                 for gn, val_f in zip(nomos_grn[gcol].to_numpy(), w_arr.tolist()):
                     gi = name_to_idx.get(gn if isinstance(gn, str) else str(gn))
                     if gi is not None and math.isfinite(val_f):
