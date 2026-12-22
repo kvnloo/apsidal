@@ -8,48 +8,136 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-_NON_REAL_SCALARS = (
-    bool, np.bool_, complex, np.complexfloating,
+_NON_REAL_NO_BOOL = (
+    complex, np.complexfloating,
     datetime.date, datetime.timedelta, np.datetime64, np.timedelta64,
 )
+_NON_REAL_SCALARS = (bool, np.bool_) + _NON_REAL_NO_BOOL
+_CHUNK_ROWS = 4096
 
 
-def _reject_non_real_dtype(dt: Any, label: str) -> None:
+def _first_col(df: pd.DataFrame, name: str) -> pd.Series | None:
+    if name not in df.columns:
+        return None
+    col = df[name]
+    return col.iloc[:, 0] if isinstance(col, pd.DataFrame) else col
+
+
+def _reject_non_real_dtype(dt: Any, label: str, *, allow_bool: bool = False) -> None:
+    kind = getattr(dt, "kind", None)
     if (
-        pd.api.types.is_bool_dtype(dt) or pd.api.types.is_complex_dtype(dt)
-        or pd.api.types.is_datetime64_any_dtype(dt) or pd.api.types.is_timedelta64_dtype(dt)
+        (not allow_bool and (kind == "b" or pd.api.types.is_bool_dtype(dt)))
+        or kind in ("c", "M", "m")
+        or pd.api.types.is_complex_dtype(dt)
+        or pd.api.types.is_datetime64_any_dtype(dt)
+        or pd.api.types.is_timedelta64_dtype(dt)
     ):
         raise TypeError(f"Unsupported non-numeric {label} dtype: {dt}")
 
 
-def _numeric_series_f64(ser: pd.Series, label: str) -> np.ndarray:
-    """Convert a pandas Series to float64, mapping missing values to NaN and rejecting non-real inputs."""
-    dt = ser.dtype
-    if isinstance(dt, np.dtype) and dt.kind in ("f", "i", "u"):
-        return ser.to_numpy(dtype=np.float64, copy=False)
-    if isinstance(dt, pd.CategoricalDtype):
-        _reject_non_real_dtype(dt.categories.dtype, label)
+def _coerce_real_scalar(v: Any, label: str, *, allow_bool: bool = False) -> float:
+    t = type(v)
+    if t is float:
+        return v
+    if t is int:
+        return float(v)
+    if v is None or v is pd.NA or v is pd.NaT:
+        return math.nan
+    if t is str:
+        return float(v)
+    if t is bool:
+        if not allow_bool:
+            raise TypeError(f"Unsupported non-numeric {label} value: bool")
+        return 1.0 if v else 0.0
+    if isinstance(v, (complex, np.complexfloating)):
+        raise TypeError(f"Unsupported non-numeric {label} value: {t.__name__}")
+    if np.isscalar(v) and pd.isna(v):
+        return math.nan
+    if isinstance(v, _NON_REAL_NO_BOOL if allow_bool else _NON_REAL_SCALARS):
+        raise TypeError(f"Unsupported non-numeric {label} value: {t.__name__}")
+    return float(v)
+
+
+def _iter_object_floats(vals: Any, label: str, allow_bool: bool):
+    for v in vals:
+        t = type(v)
+        if t is float:
+            yield v
+        elif t is int:
+            yield float(v)
+        elif v is None or v is pd.NA or v is pd.NaT:
+            yield math.nan
+        elif t is str:
+            yield float(v)
+        elif t is bool:
+            if not allow_bool:
+                raise TypeError(f"Unsupported non-numeric {label} value: bool")
+            yield 1.0 if v else 0.0
+        else:
+            yield _coerce_real_scalar(v, label, allow_bool=allow_bool)
+
+
+def _iter_gene_score_chunks(g_ser: pd.Series, v_ser: pd.Series, label: str, *, allow_bool: bool = False):
+    """Yield (gene_chunk_np, val_chunk_iter) pairs in bounded chunks, rejecting non-real dtypes/values."""
+    dt = v_ser.dtype
+    mode = "obj"
+    cats: list[float] | None = None
+    if isinstance(dt, np.dtype):
+        k = dt.kind
+        if k in ("f", "i", "u") or (allow_bool and k == "b"):
+            mode = "np_real"
+        elif k in ("b", "c", "M", "m"):
+            raise TypeError(f"Unsupported non-numeric {label} dtype: {dt}")
+    elif isinstance(dt, pd.CategoricalDtype):
+        cats = []
+        for _, v_it in _iter_gene_score_chunks(pd.Series(dt.categories), pd.Series(dt.categories), label, allow_bool=allow_bool):
+            cats.extend(v_it)
+        mode = "cat"
     else:
-        _reject_non_real_dtype(dt, label)
-        if pd.api.types.is_float_dtype(dt) or pd.api.types.is_integer_dtype(dt):
-            return ser.to_numpy(dtype=np.float64, na_value=np.nan)
-    if dt == object or isinstance(dt, pd.CategoricalDtype):
-        if any(issubclass(t, _NON_REAL_SCALARS) for t in set(map(type, ser.to_numpy(copy=False)))):
-            raise TypeError(f"Unsupported non-numeric {label} element in {dt} column")
-    num = pd.to_numeric(ser, errors="raise")
-    _reject_non_real_dtype(num.dtype, label)
-    return num.to_numpy(dtype=np.float64, na_value=np.nan)
+        _reject_non_real_dtype(dt, label, allow_bool=allow_bool)
+        if (
+            pd.api.types.is_float_dtype(dt)
+            or pd.api.types.is_integer_dtype(dt)
+            or (allow_bool and pd.api.types.is_bool_dtype(dt))
+        ):
+            mode = "ext_real"
+
+    n = len(v_ser)
+    for s0 in range(0, n, _CHUNK_ROWS):
+        s1 = min(n, s0 + _CHUNK_ROWS)
+        whole = (s0 == 0 and s1 == n)
+        g_chunk = (g_ser if whole else g_ser.iloc[s0:s1]).to_numpy(copy=False)
+        vc = v_ser if whole else v_ser.iloc[s0:s1]
+        if mode == "np_real":
+            yield g_chunk, vc.to_numpy(dtype=np.float64, copy=False).tolist()
+        elif mode == "ext_real":
+            yield g_chunk, vc.to_numpy(dtype=np.float64, na_value=np.nan).tolist()
+        elif mode == "cat":
+            assert cats is not None
+            codes = vc.cat.codes.to_numpy(copy=False)
+            yield g_chunk, (math.nan if c < 0 else cats[c] for c in codes)
+        else:
+            yield g_chunk, _iter_object_floats(vc.to_numpy(copy=False), label, allow_bool)
 
 
-def _numeric_array_f64(arr: Any, label: str) -> np.ndarray:
-    """Convert an array-like to float64 while rejecting bool, complex, and datetime/timedelta inputs."""
-    raw = np.asarray(arr)
-    if raw.dtype == np.float64:
+def _numeric_array_f64(arr: Any, label: str, *, allow_bool: bool = False) -> np.ndarray:
+    """Convert an array-like to float64 while rejecting non-real inputs."""
+    raw = arr if isinstance(arr, np.ndarray) else np.asarray(arr)
+    dt = raw.dtype
+    if dt == np.float64:
         return raw
-    if raw.dtype.kind in ("b", "c", "M", "m"):
-        raise TypeError(f"Unsupported non-numeric {label} dtype: {raw.dtype}")
-    if raw.dtype == object and any(issubclass(t, _NON_REAL_SCALARS) for t in set(map(type, raw.ravel()))):
-        raise TypeError(f"Unsupported non-numeric {label} element in object array")
+    k = dt.kind
+    if k in ("f", "i", "u") or (allow_bool and k == "b"):
+        return np.asarray(raw, dtype=np.float64)
+    if k in ("b", "c", "M", "m"):
+        raise TypeError(f"Unsupported non-numeric {label} dtype: {dt}")
+    if dt == object:
+        out = np.fromiter(
+            _iter_object_floats(raw.ravel(), label, allow_bool),
+            dtype=np.float64,
+            count=raw.size,
+        )
+        return out.reshape(raw.shape)
     return np.asarray(raw, dtype=np.float64)
 
 def _strip_gene_version(gid: str) -> str:
@@ -146,20 +234,22 @@ def link_genes(
             if gi is None:
                 continue
             pp4_raw = item.get("pp_h4", 0.0)
-            if isinstance(pp4_raw, _NON_REAL_SCALARS):
-                raise TypeError(f"Unsupported non-numeric eqtl_coloc pp_h4 type: {type(pp4_raw).__name__}")
-            if pd.isna(pp4_raw):
-                continue
-            pp4_f = float(pp4_raw)
+            t = type(pp4_raw)
+            if t is float:
+                pp4_f = pp4_raw
+            elif t is int:
+                pp4_f = float(pp4_raw)
+            else:
+                pp4_f = _coerce_real_scalar(pp4_raw, "eqtl_coloc pp_h4")
             if not math.isfinite(pp4_f):
                 continue
-            pp4 = float(np.clip(pp4_f, 0.0, 1.0))
+            pp4 = 0.0 if pp4_f <= 0.0 else (1.0 if pp4_f >= 1.0 else pp4_f)
             if pp4 > eqtl_gene_pp[gi]:
                 eqtl_gene_pp[gi] = pp4
             sp = item.get("snp_pp_h4")
             used_snp = False
             if sp is not None:
-                sp_raw = _numeric_array_f64(sp, "eqtl_coloc snp_pp_h4")
+                sp_raw = sp if (type(sp) is np.ndarray and sp.dtype == np.float64) else _numeric_array_f64(sp, "eqtl_coloc snp_pp_h4")
                 if sp_raw.shape == (p,):
                     sp_arr = np.where(np.isfinite(sp_raw), np.clip(sp_raw, 0.0, 1.0), 0.0)
                     var_pp = pp4 * sp_arr
@@ -178,51 +268,68 @@ def link_genes(
         idf = intaglio_links if isinstance(intaglio_links, pd.DataFrame) else pd.DataFrame(intaglio_links)
         chrom_str = None if chrom is None else _norm_chrom(chrom)
         chrom_match: dict[Any, bool] = {}
+        ch_col = _first_col(idf, "chrom") if chrom_str is not None else None
+        gn_col = _first_col(idf, "gene_name")
+        gid_col = _first_col(idf, "gene_id")
+        st_col = _first_col(idf, "start")
+        en_col = _first_col(idf, "end")
+        pl_col = _first_col(idf, "p_link")
         check_int_types = any(
-            not (isinstance(idf[c].dtype, np.dtype) and idf[c].dtype.kind in ("f", "i", "u"))
-            for c in ("start", "end", "p_link")
-            if c in idf.columns
+            col is not None and not (isinstance(col.dtype, np.dtype) and col.dtype.kind in ("f", "i", "u"))
+            for col in (st_col, en_col, pl_col)
         )
-        for row in idf.itertuples(index=False):
-            if chrom_str is not None and hasattr(row, "chrom"):
-                raw_c = row.chrom
-                key = raw_c if isinstance(raw_c, str) else str(raw_c)
-                matched = chrom_match.get(key)
-                if matched is None:
-                    matched = _norm_chrom(key) == chrom_str
-                    chrom_match[key] = matched
-                if not matched:
+        n_rows = len(idf)
+        for s0 in range(0, n_rows, _CHUNK_ROWS):
+            s1 = min(n_rows, s0 + _CHUNK_ROWS)
+            whole = (s0 == 0 and s1 == n_rows)
+            ch_arr = (ch_col if whole else ch_col.iloc[s0:s1]).to_numpy(copy=False) if ch_col is not None else None
+            gn_arr = (gn_col if whole else gn_col.iloc[s0:s1]).to_numpy(copy=False) if gn_col is not None else None
+            gid_arr = (gid_col if whole else gid_col.iloc[s0:s1]).to_numpy(copy=False) if gid_col is not None else None
+            st_arr = (st_col if whole else st_col.iloc[s0:s1]).to_numpy(copy=False) if st_col is not None else None
+            en_arr = (en_col if whole else en_col.iloc[s0:s1]).to_numpy(copy=False) if en_col is not None else None
+            pl_arr = (pl_col if whole else pl_col.iloc[s0:s1]).to_numpy(copy=False) if pl_col is not None else None
+            for i in range(s1 - s0):
+                if ch_arr is not None:
+                    raw_c = ch_arr[i]
+                    key = raw_c if isinstance(raw_c, str) else str(raw_c)
+                    matched = chrom_match.get(key)
+                    if matched is None:
+                        matched = _norm_chrom(key) == chrom_str
+                        chrom_match[key] = matched
+                    if not matched:
+                        continue
+                gn_raw = "" if gn_arr is None else gn_arr[i]
+                gi = name_to_idx.get(gn_raw if isinstance(gn_raw, str) else str(gn_raw))
+                if gi is None and gid_arr is not None:
+                    gi = id_to_idx.get(_strip_gene_version(str(gid_arr[i])))
+                if gi is None:
                     continue
-            gn = str(getattr(row, "gene_name", ""))
-            gi = name_to_idx.get(gn)
-            if gi is None and hasattr(row, "gene_id"):
-                gi = id_to_idx.get(_strip_gene_version(str(row.gene_id)))
-            if gi is None:
-                continue
-            st_raw = getattr(row, "start", -1.0)
-            en_raw = getattr(row, "end", -1.0)
-            pl_raw = getattr(row, "p_link", 0.0)
-            if check_int_types:
-                if isinstance(st_raw, _NON_REAL_SCALARS) or isinstance(en_raw, _NON_REAL_SCALARS) or isinstance(pl_raw, _NON_REAL_SCALARS):
-                    raise TypeError("Unsupported non-numeric intaglio_links coordinate or p_link value")
-                if pd.isna(st_raw) or pd.isna(en_raw) or pd.isna(pl_raw):
+                st_raw = -1.0 if st_arr is None else st_arr[i]
+                en_raw = -1.0 if en_arr is None else en_arr[i]
+                pl_raw = 0.0 if pl_arr is None else pl_arr[i]
+                if check_int_types:
+                    st = _coerce_real_scalar(st_raw, "intaglio_links start")
+                    en = _coerce_real_scalar(en_raw, "intaglio_links end")
+                    pl_f = _coerce_real_scalar(pl_raw, "intaglio_links p_link")
+                else:
+                    st = float(st_raw)
+                    en = float(en_raw)
+                    pl_f = float(pl_raw)
+                if not (math.isfinite(st) and math.isfinite(en) and math.isfinite(pl_f)) or pl_f <= 0.0:
                     continue
-            st = float(st_raw)
-            en = float(en_raw)
-            pl_f = float(pl_raw)
-            if not (math.isfinite(st) and math.isfinite(en) and math.isfinite(pl_f)) or pl_f <= 0.0:
-                continue
-            pl = 0.999999 if pl_f > 0.999999 else pl_f
-            hit = (pos >= st) & (pos <= en)
-            if np.any(hit):
-                # Zero-tuning log(1 + odds) = -log(1 - p_link)
-                log_intaglio[gi, hit] = np.maximum(log_intaglio[gi, hit], -math.log1p(-pl))
+                pl = 0.999999 if pl_f > 0.999999 else pl_f
+                hit = (pos >= st) & (pos <= en)
+                if np.any(hit):
+                    # Zero-tuning log(1 + odds) = -log(1 - p_link)
+                    log_intaglio[gi, hit] = np.maximum(log_intaglio[gi, hit], -math.log1p(-pl))
 
     # 5. Gene-level regulatory network centrality (nomos GRNResult or DataFrame)
     log_grn = np.zeros(G, dtype=np.float64)
     if nomos_grn is not None:
         if hasattr(nomos_grn, "gene_names") and hasattr(nomos_grn, "weights"):
-            wmat = np.abs(_numeric_array_f64(nomos_grn.weights, "GRN weights"))
+            raw_w = nomos_grn.weights
+            w_f64 = raw_w if (type(raw_w) is np.ndarray and raw_w.dtype == np.float64) else _numeric_array_f64(raw_w, "GRN weights", allow_bool=True)
+            wmat = np.abs(w_f64)
             if wmat.ndim == 2 and wmat.shape[0] > 0:
                 g_strength = np.max(wmat, axis=0)
                 if not np.isfinite(g_strength).all():
@@ -242,14 +349,16 @@ def link_genes(
             gcol = "target" if "target" in nomos_grn.columns else ("gene_name" if "gene_name" in nomos_grn.columns else None)
             wcol = "weight" if "weight" in nomos_grn.columns else None
             if gcol and wcol:
-                w_arr = _numeric_series_f64(nomos_grn[wcol], "GRN weight")
-                for gn, val_f in zip(nomos_grn[gcol].to_numpy(), w_arr.tolist()):
-                    gi = name_to_idx.get(gn if isinstance(gn, str) else str(gn))
-                    if gi is not None and math.isfinite(val_f):
-                        av = -val_f if val_f < 0.0 else val_f
-                        v = math.log1p(av if av < 1.0 else 1.0)
-                        if v > log_grn[gi]:
-                            log_grn[gi] = v
+                g_ser = _first_col(nomos_grn, gcol)
+                w_ser = _first_col(nomos_grn, wcol)
+                for g_chunk, w_chunk in _iter_gene_score_chunks(g_ser, w_ser, "GRN weight", allow_bool=True):
+                    for gn, val_f in zip(g_chunk, w_chunk):
+                        gi = name_to_idx.get(gn if isinstance(gn, str) else str(gn))
+                        if gi is not None and math.isfinite(val_f):
+                            av = -val_f if val_f < 0.0 else val_f
+                            v = math.log1p(av if av < 1.0 else 1.0)
+                            if v > log_grn[gi]:
+                                log_grn[gi] = v
 
     # 6. Differential expression / lfsr support (Isocline IsoclineResult or DataFrame)
     log_de = np.zeros(G, dtype=np.float64)
@@ -259,14 +368,16 @@ def link_genes(
             gcol = "gene" if "gene" in tdf.columns else ("gene_name" if "gene_name" in tdf.columns else None)
             scol = "lfsr" if "lfsr" in tdf.columns else ("padj" if "padj" in tdf.columns else None)
             if gcol and scol:
-                s_arr = _numeric_series_f64(tdf[scol], f"DE {scol}")
-                for gn, val_f in zip(tdf[gcol].to_numpy(), s_arr.tolist()):
-                    gi = name_to_idx.get(gn if isinstance(gn, str) else str(gn))
-                    if gi is not None and math.isfinite(val_f):
-                        prob_de = 0.0 if val_f >= 1.0 else (1.0 if val_f <= 0.0 else 1.0 - val_f)
-                        v = math.log1p(prob_de)
-                        if v > log_de[gi]:
-                            log_de[gi] = v
+                g_ser = _first_col(tdf, gcol)
+                s_ser = _first_col(tdf, scol)
+                for g_chunk, s_chunk in _iter_gene_score_chunks(g_ser, s_ser, f"DE {scol}"):
+                    for gn, val_f in zip(g_chunk, s_chunk):
+                        gi = name_to_idx.get(gn if isinstance(gn, str) else str(gn))
+                        if gi is not None and math.isfinite(val_f):
+                            prob_de = 0.0 if val_f >= 1.0 else (1.0 if val_f <= 0.0 else 1.0 - val_f)
+                            v = math.log1p(prob_de)
+                            if v > log_de[gi]:
+                                log_de[gi] = v
 
     # Combine per-variant gene posterior P(g | variant j is causal)
     # Zero-tuning eQTL colocalization log(1 + odds) = -log(1 - q_eqtl)

@@ -187,18 +187,19 @@ def test_link_genes_df_grn_fails_closed_and_chrom_cache_key_isolated():
     assert scores["G2"] < base["G2"]
 
 
-def test_link_genes_isocline_de_nullable_missing_and_non_real_guards():
-    """isocline_de skips pd.NA/None/non-finite scores cleanly and rejects non-real evidence inputs."""
-    from types import SimpleNamespace
-
+def test_link_genes_isocline_de_nullable_and_text_nan_missing():
+    """isocline_de treats pd.NA, None, pd.NaT, non-finite, and text nan scores as missing."""
     fm, pos, genes = _fixture()
     ref = _by_name(apsidal.link_genes(fm, pos, genes, isocline_de=pd.DataFrame({"gene": ["G1"], "lfsr": [0.05]})))
     assert ref["G1"] > _by_name(apsidal.link_genes(fm, pos, genes))["G1"]
-
     for col in (
         pd.array([0.05, pd.NA], dtype="Float64"),
         pd.Series([0.05, None], dtype=object),
         pd.Series([0.05, pd.NA], dtype=object),
+        pd.Series([0.05, pd.NaT], dtype=object),
+        pd.Series(["0.05", "nan"], dtype=object),
+        pd.Series(["0.05", "NaN"]),
+        pd.Series(pd.Categorical(["0.05", "nan"])),
         pd.Series([0.05, np.nan]),
         pd.Series([0.05, np.inf]),
     ):
@@ -207,32 +208,101 @@ def test_link_genes_isocline_de_nullable_missing_and_non_real_guards():
         scores = _by_name(out)
         assert abs(scores["G1"] - ref["G1"]) < 1e-12 and abs(scores["G2"] - ref["G2"]) < 1e-12
 
-    for bad in (
+
+def test_link_genes_isocline_de_rejects_non_real_and_malformed():
+    """isocline_de rejects boolean, complex, temporal (including duration[pyarrow]), and malformed strings."""
+    import importlib.util
+
+    fm, pos, genes = _fixture()
+    bad_cols = [
         np.array([False, True], dtype=bool),
         pd.array([False, pd.NA], dtype="boolean"),
         pd.Series([False, 0.05], dtype=object),
         np.array([0.05 + 0j, 0.5 + 1j], dtype=np.complex128),
         pd.Series([0.05, np.complex128(0.5 + 1j)], dtype=object),
         pd.to_datetime(["2026-01-01", "2026-01-02"]),
+        pd.to_timedelta(["1D", "2D"]),
         pd.Series(["0.05", "bad"]),
-    ):
+    ]
+    if importlib.util.find_spec("pyarrow") is not None:
+        bad_cols.append(pd.Series([pd.Timedelta("1D"), pd.Timedelta("2D")], dtype="duration[ns][pyarrow]"))
+        bad_cols.append(pd.Series([False, True], dtype="bool[pyarrow]"))
+    for bad in bad_cols:
         with pytest.raises((TypeError, ValueError)):
             apsidal.link_genes(fm, pos, genes, isocline_de=pd.DataFrame({"gene": ["G1", "UNMATCHED"], "lfsr": bad}))
-        with pytest.raises((TypeError, ValueError)):
+
+
+def test_link_genes_grn_accepts_boolean_and_rejects_other_non_real():
+    """Boolean GRN adjacency matrices/columns stay valid (1.0/0.0) while complex/temporal inputs fail closed."""
+    import importlib.util
+    from types import SimpleNamespace
+
+    fm, pos, genes = _fixture()
+    ref_mat = _by_name(apsidal.link_genes(
+        fm, pos, genes,
+        nomos_grn=SimpleNamespace(gene_names=["G1", "G2"], weights=np.array([[1.0, 0.0], [0.0, 0.0]])),
+    ))
+    for wmat in (
+        np.array([[True, False], [False, False]], dtype=bool),
+        np.array([[True, False], [False, None]], dtype=object),
+    ):
+        got = _by_name(apsidal.link_genes(fm, pos, genes, nomos_grn=SimpleNamespace(gene_names=["G1", "G2"], weights=wmat)))
+        assert abs(got["G1"] - ref_mat["G1"]) < 1e-12 and abs(got["G2"] - ref_mat["G2"]) < 1e-12
+
+    for wcol in (
+        np.array([True, False], dtype=bool),
+        pd.array([True, pd.NA], dtype="boolean"),
+        pd.Series([True, False], dtype=object),
+    ):
+        got = _by_name(apsidal.link_genes(fm, pos, genes, nomos_grn=pd.DataFrame({"target": ["G1", "G2"], "weight": wcol})))
+        assert abs(got["G1"] - ref_mat["G1"]) < 1e-12 and abs(got["G2"] - ref_mat["G2"]) < 1e-12
+
+    with pytest.raises(TypeError):
+        apsidal.link_genes(
+            fm, pos, genes,
+            nomos_grn=SimpleNamespace(gene_names=["G1", "G2"], weights=np.array([[0.9 + 1j, 0.0], [0.0, 0.2]])),
+        )
+    bad_df_cols = [pd.to_timedelta(["1D", "2D"]), pd.Series([0.5, 1 + 2j], dtype=object)]
+    if importlib.util.find_spec("pyarrow") is not None:
+        bad_df_cols.append(pd.Series([pd.Timedelta("1D"), pd.Timedelta("2D")], dtype="duration[ns][pyarrow]"))
+    for bad in bad_df_cols:
+        with pytest.raises(TypeError):
             apsidal.link_genes(fm, pos, genes, nomos_grn=pd.DataFrame({"target": ["G1", "G2"], "weight": bad}))
 
-    for bad_w in (np.array([[True, False], [False, True]], dtype=bool), np.array([[0.9 + 1j, 0.0], [0.0, 0.2]])):
-        with pytest.raises(TypeError):
-            apsidal.link_genes(fm, pos, genes, nomos_grn=SimpleNamespace(gene_names=["G1", "G2"], weights=bad_w))
+
+def test_link_genes_eqtl_coloc_nat_missing_and_non_real_guards():
+    """eqtl_coloc skips pd.NaT as missing and rejects boolean/complex/temporal inputs."""
+    fm, pos, genes = _fixture()
+    base = _by_name(apsidal.link_genes(fm, pos, genes))
+    out_nat = apsidal.link_genes(fm, pos, genes, eqtl_coloc=[{"gene_id": "ENSG1", "pp_h4": pd.NaT}])
+    assert abs(_by_name(out_nat)["G1"] - base["G1"]) < 1e-12
     for bad_eqtl in (
         {"gene_id": "ENSG1", "pp_h4": True},
         {"gene_id": "ENSG1", "pp_h4": np.complex128(0.9 + 1j)},
+        {"gene_id": "ENSG1", "pp_h4": pd.Timestamp("2026-01-01")},
         {"gene_id": "ENSG1", "pp_h4": 0.9, "snp_pp_h4": np.ones(len(pos), dtype=bool)},
         {"gene_id": "ENSG1", "pp_h4": 0.9, "snp_pp_h4": np.full(len(pos), 0.1 + 1j, dtype=np.complex128)},
     ):
         with pytest.raises(TypeError):
             apsidal.link_genes(fm, pos, genes, eqtl_coloc=[bad_eqtl])
-    for bad_pl in (True, np.complex128(0.8 + 1j)):
+
+
+def test_link_genes_intaglio_nat_duplicate_cols_and_non_real_guards():
+    """intaglio_links skips pd.NaT, uses first duplicate column, and rejects non-real values."""
+    fm, pos, genes = _fixture()
+    base = _by_name(apsidal.link_genes(fm, pos, genes))
+    nat_df = pd.DataFrame({"chrom": ["chr1"], "start": pd.Series([104_000.0], dtype=object), "end": [106_000.0], "gene_name": ["G2"], "p_link": pd.Series([pd.NaT], dtype=object)})
+    assert abs(_by_name(apsidal.link_genes(fm, pos, genes, chrom="chr1", intaglio_links=nat_df))["G2"] - base["G2"]) < 1e-12
+
+    dup_df = pd.concat([
+        pd.DataFrame({"chrom": ["chr1"], "start": [104_000.0], "end": [106_000.0], "gene_name": ["G2"], "p_link": [0.9]}),
+        pd.DataFrame({"start": [0.0], "end": [1.0], "p_link": [0.0]}),
+    ], axis=1)
+    ref_int = _by_name(apsidal.link_genes(fm, pos, genes, chrom="chr1", intaglio_links=dup_df.iloc[:, :5]))
+    got_dup = _by_name(apsidal.link_genes(fm, pos, genes, chrom="chr1", intaglio_links=dup_df))
+    assert abs(got_dup["G2"] - ref_int["G2"]) < 1e-12 and got_dup["G2"] > base["G2"]
+
+    for bad_pl in (True, np.complex128(0.8 + 1j), pd.Timestamp("2026-01-01")):
         with pytest.raises(TypeError):
             apsidal.link_genes(
                 fm, pos, genes, chrom="chr1",
