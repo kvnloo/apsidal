@@ -229,7 +229,7 @@ def test_link_genes_isocline_de_rejects_non_real_and_malformed():
         bad_cols.append(pd.Series([False, True], dtype="bool[pyarrow]"))
     for bad in bad_cols:
         with pytest.raises((TypeError, ValueError)):
-            apsidal.link_genes(fm, pos, genes, isocline_de=pd.DataFrame({"gene": ["G1", "UNMATCHED"], "lfsr": bad}))
+            apsidal.link_genes(fm, pos, genes, isocline_de=pd.DataFrame({"gene": ["G1", "G2"], "lfsr": bad}))
 
 
 def test_link_genes_grn_accepts_boolean_and_rejects_other_non_real():
@@ -308,3 +308,101 @@ def test_link_genes_intaglio_nat_duplicate_cols_and_non_real_guards():
                 fm, pos, genes, chrom="chr1",
                 intaglio_links=pd.DataFrame({"chrom": ["chr1"], "start": [104_000.0], "end": [106_000.0], "gene_name": ["G2"], "p_link": [bad_pl]}),
             )
+def test_link_genes_nullable_int_keys_with_pd_na_chunk_order_invariant():
+    """Nullable integer keys (Int64 / int64[pyarrow]) with pd.NA must not cast to '1.0' or depend on row order."""
+    import importlib.util
+
+    fm, pos, genes = _fixture()
+    genes_num = genes.copy()
+    genes_num["gene_name"] = ["1", "2"]
+    base = _by_name(apsidal.link_genes(fm, pos, genes_num))
+    n_pad = 5000  # spans > 4,096-row chunks
+
+    # INTAGLIO chrom & gene_name as Int64 with pd.NA in the same chunk as matched row
+    int_base = pd.DataFrame({
+        "chrom": pd.array([1] + [2] * n_pad, dtype="Int64"),
+        "gene_name": pd.array([2] + [99] * n_pad, dtype="Int64"),
+        "start": [104_000.0] + [1.0] * n_pad,
+        "end": [106_000.0] + [2.0] * n_pad,
+        "p_link": [0.85] + [0.1] * n_pad,
+    })
+    int_with_na = int_base.copy()
+    int_with_na.loc[10, "chrom"] = pd.NA
+    int_with_na.loc[11, "gene_name"] = pd.NA
+    int_shuffled = int_with_na.iloc[::-1].reset_index(drop=True)
+
+    ref_int = _by_name(apsidal.link_genes(fm, pos, genes_num, chrom="chr1", intaglio_links=int_base))
+    got_na = _by_name(apsidal.link_genes(fm, pos, genes_num, chrom="chr1", intaglio_links=int_with_na))
+    got_shuf = _by_name(apsidal.link_genes(fm, pos, genes_num, chrom="chr1", intaglio_links=int_shuffled))
+    assert np.isclose(got_na["2"], ref_int["2"])
+    assert np.isclose(got_shuf["2"], ref_int["2"])
+    assert got_na["2"] > base["2"] + 0.01
+
+    # isocline_de gene column as Int64 with pd.NA across >4,096 rows
+    de_base = pd.DataFrame({
+        "gene": pd.array([2] + [99] * n_pad, dtype="Int64"),
+        "lfsr": [0.05] + [0.5] * n_pad,
+    })
+    de_with_na = de_base.copy()
+    de_with_na.loc[10, "gene"] = pd.NA
+    de_shuf = de_with_na.iloc[::-1].reset_index(drop=True)
+    ref_de = _by_name(apsidal.link_genes(fm, pos, genes_num, isocline_de=de_base))
+    got_de_na = _by_name(apsidal.link_genes(fm, pos, genes_num, isocline_de=de_with_na))
+    got_de_shuf = _by_name(apsidal.link_genes(fm, pos, genes_num, isocline_de=de_shuf))
+    assert np.isclose(got_de_na["2"], ref_de["2"])
+    assert np.isclose(got_de_shuf["2"], ref_de["2"])
+    assert got_de_na["2"] > base["2"] + 0.01
+
+    if importlib.util.find_spec("pyarrow") is not None:
+        int_pa = pd.DataFrame({
+            "chrom": pd.Series([1, pd.NA] + [2] * n_pad, dtype="int64[pyarrow]"),
+            "gene_name": pd.Series([2, pd.NA] + [99] * n_pad, dtype="int64[pyarrow]"),
+            "start": [104_000.0, 1.0] + [1.0] * n_pad,
+            "end": [106_000.0, 2.0] + [2.0] * n_pad,
+            "p_link": [0.85, 0.1] + [0.1] * n_pad,
+        })
+        got_pa = _by_name(apsidal.link_genes(fm, pos, genes_num, chrom="chr1", intaglio_links=int_pa))
+        assert np.isclose(got_pa["2"], ref_int["2"])
+
+
+def test_link_genes_grn_np_matrix_and_blank_string_weight():
+    """np.matrix GRN weights (e.g. scipy sparse .todense()) and blank string '' GRN DataFrame weights match main."""
+    from types import SimpleNamespace
+    import scipy.sparse as sp
+
+    fm, pos, genes = _fixture()
+    base = _by_name(apsidal.link_genes(fm, pos, genes))
+    w_arr = np.array([[0.9, 0.0, 0.8], [0.0, 0.2, 0.9]], dtype=np.float64)
+    # Include a non-locus leading gene so 2D np.matrix column-max bugs silently drop evidence or fail
+    ref = _by_name(apsidal.link_genes(
+        fm, pos, genes,
+        nomos_grn=SimpleNamespace(gene_names=["OTHER", "G1", "G2"], weights=w_arr),
+    ))
+    got_mat = _by_name(apsidal.link_genes(
+        fm, pos, genes,
+        nomos_grn=SimpleNamespace(gene_names=["OTHER", "G1", "G2"], weights=sp.csr_matrix(w_arr).todense()),
+    ))
+    assert np.isclose(got_mat["G1"], ref["G1"])
+    assert np.isclose(got_mat["G2"], ref["G2"])
+    assert got_mat["G2"] > base["G2"] + 0.01
+
+    # Blank string '' in GRN DataFrame weight treated as missing (matching main's pd.to_numeric)
+    ref_df = _by_name(apsidal.link_genes(
+        fm, pos, genes,
+        nomos_grn=pd.DataFrame({"target": ["G2"], "weight": [0.8]}),
+    ))
+    for w_col in (
+        pd.Series(["0.8", ""], dtype=object),
+        pd.Series(["0.8", ""], dtype="string"),
+    ):
+        got_df = _by_name(apsidal.link_genes(
+            fm, pos, genes,
+            nomos_grn=pd.DataFrame({"target": ["G2", "G1"], "weight": w_col}),
+        ))
+        assert np.isclose(got_df["G1"], ref_df["G1"])
+        assert np.isclose(got_df["G2"], ref_df["G2"])
+    with pytest.raises(ValueError):
+        apsidal.link_genes(
+            fm, pos, genes,
+            nomos_grn=pd.DataFrame({"target": ["G2", "G1"], "weight": pd.Series(["0.8", "  "], dtype=object)}),
+        )
