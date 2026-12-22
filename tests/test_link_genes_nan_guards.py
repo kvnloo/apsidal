@@ -185,3 +185,56 @@ def test_link_genes_df_grn_fails_closed_and_chrom_cache_key_isolated():
     scores = _by_name(out)
     assert scores["G1"] > base["G1"]
     assert scores["G2"] < base["G2"]
+
+
+def test_link_genes_isocline_de_nullable_missing_and_non_real_guards():
+    """isocline_de skips pd.NA/None/non-finite scores cleanly and rejects non-real evidence inputs."""
+    from types import SimpleNamespace
+
+    fm, pos, genes = _fixture()
+    ref = _by_name(apsidal.link_genes(fm, pos, genes, isocline_de=pd.DataFrame({"gene": ["G1"], "lfsr": [0.05]})))
+    assert ref["G1"] > _by_name(apsidal.link_genes(fm, pos, genes))["G1"]
+
+    for col in (
+        pd.array([0.05, pd.NA], dtype="Float64"),
+        pd.Series([0.05, None], dtype=object),
+        pd.Series([0.05, pd.NA], dtype=object),
+        pd.Series([0.05, np.nan]),
+        pd.Series([0.05, np.inf]),
+    ):
+        out = apsidal.link_genes(fm, pos, genes, isocline_de=pd.DataFrame({"gene": ["G1", "G2"], "lfsr": col}))
+        json.dumps(out, allow_nan=False)
+        scores = _by_name(out)
+        assert abs(scores["G1"] - ref["G1"]) < 1e-12 and abs(scores["G2"] - ref["G2"]) < 1e-12
+
+    for bad in (
+        np.array([False, True], dtype=bool),
+        pd.array([False, pd.NA], dtype="boolean"),
+        pd.Series([False, 0.05], dtype=object),
+        np.array([0.05 + 0j, 0.5 + 1j], dtype=np.complex128),
+        pd.Series([0.05, np.complex128(0.5 + 1j)], dtype=object),
+        pd.to_datetime(["2026-01-01", "2026-01-02"]),
+        pd.Series(["0.05", "bad"]),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            apsidal.link_genes(fm, pos, genes, isocline_de=pd.DataFrame({"gene": ["G1", "UNMATCHED"], "lfsr": bad}))
+        with pytest.raises((TypeError, ValueError)):
+            apsidal.link_genes(fm, pos, genes, nomos_grn=pd.DataFrame({"target": ["G1", "G2"], "weight": bad}))
+
+    for bad_w in (np.array([[True, False], [False, True]], dtype=bool), np.array([[0.9 + 1j, 0.0], [0.0, 0.2]])):
+        with pytest.raises(TypeError):
+            apsidal.link_genes(fm, pos, genes, nomos_grn=SimpleNamespace(gene_names=["G1", "G2"], weights=bad_w))
+    for bad_eqtl in (
+        {"gene_id": "ENSG1", "pp_h4": True},
+        {"gene_id": "ENSG1", "pp_h4": np.complex128(0.9 + 1j)},
+        {"gene_id": "ENSG1", "pp_h4": 0.9, "snp_pp_h4": np.ones(len(pos), dtype=bool)},
+        {"gene_id": "ENSG1", "pp_h4": 0.9, "snp_pp_h4": np.full(len(pos), 0.1 + 1j, dtype=np.complex128)},
+    ):
+        with pytest.raises(TypeError):
+            apsidal.link_genes(fm, pos, genes, eqtl_coloc=[bad_eqtl])
+    for bad_pl in (True, np.complex128(0.8 + 1j)):
+        with pytest.raises(TypeError):
+            apsidal.link_genes(
+                fm, pos, genes, chrom="chr1",
+                intaglio_links=pd.DataFrame({"chrom": ["chr1"], "start": [104_000.0], "end": [106_000.0], "gene_name": ["G2"], "p_link": [bad_pl]}),
+            )
