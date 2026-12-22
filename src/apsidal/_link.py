@@ -128,6 +128,8 @@ def _iter_matched_gene_scores(
             mode = "ext_real"
 
     n = len(v_ser)
+    if isinstance(g_ser.dtype, pd.CategoricalDtype):
+        g_ser = g_ser.astype(object)
     g_dt = g_ser.dtype
     g_fast_np = g_ser.to_numpy(copy=False) if isinstance(g_dt, np.dtype) else None
     g_is_str_ext = isinstance(g_dt, pd.StringDtype)
@@ -344,6 +346,12 @@ def link_genes(
         ch_col = _first_col(idf, "chrom") if chrom_str is not None else None
         gn_col = _first_col(idf, "gene_name")
         gid_col = _first_col(idf, "gene_id")
+        if ch_col is not None and isinstance(ch_col.dtype, pd.CategoricalDtype):
+            ch_col = ch_col.astype(object)
+        if gn_col is not None and isinstance(gn_col.dtype, pd.CategoricalDtype):
+            gn_col = gn_col.astype(object)
+        if gid_col is not None and isinstance(gid_col.dtype, pd.CategoricalDtype):
+            gid_col = gid_col.astype(object)
         st_col = _first_col(idf, "start")
         en_col = _first_col(idf, "end")
         pl_col = _first_col(idf, "p_link")
