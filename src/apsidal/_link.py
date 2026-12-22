@@ -28,7 +28,7 @@ def _chunk_to_numpy(col: pd.Series, s0: int, s1: int, whole: bool) -> np.ndarray
     sub = col if whole else col.iloc[s0:s1]
     if isinstance(col.dtype, (np.dtype, pd.StringDtype)):
         return sub.to_numpy(copy=False)
-    return sub.to_numpy(dtype=object)
+    return sub.astype(object).to_numpy()
 
 
 def _reject_non_real_dtype(dt: Any, label: str, *, allow_bool: bool = False) -> None:
@@ -116,7 +116,7 @@ def _iter_matched_gene_scores(
             raise TypeError(f"Unsupported non-numeric {label} dtype: {dt}")
     elif isinstance(dt, pd.CategoricalDtype):
         _reject_non_real_dtype(dt.categories.dtype, label, allow_bool=allow_bool)
-        cat_vals = dt.categories.to_numpy(dtype=object)
+        cat_vals = dt.categories.astype(object).to_numpy()
         mode = "cat"
     else:
         _reject_non_real_dtype(dt, label, allow_bool=allow_bool)
@@ -128,42 +128,68 @@ def _iter_matched_gene_scores(
             mode = "ext_real"
 
     n = len(v_ser)
+    g_dt = g_ser.dtype
+    g_fast_np = g_ser.to_numpy(copy=False) if isinstance(g_dt, np.dtype) else None
+    g_is_str_ext = isinstance(g_dt, pd.StringDtype)
+    g_str_direct = (
+        g_is_str_ext
+        or (isinstance(g_dt, np.dtype) and g_dt.kind == "U")
+    ) and ("nan" not in name_to_idx and "<NA>" not in name_to_idx and "None" not in name_to_idx)
+    v_fast_np = v_ser.to_numpy(dtype=np.float64, copy=False) if mode == "np_real" else None
+    _get = name_to_idx.get
+    _isfinite = math.isfinite
+
     for s0 in range(0, n, _CHUNK_ROWS):
         s1 = min(n, s0 + _CHUNK_ROWS)
         whole = (s0 == 0 and s1 == n)
-        g_chunk = _chunk_to_numpy(g_ser, s0, s1, whole)
-        vc = v_ser if whole else v_ser.iloc[s0:s1]
+        if g_fast_np is not None:
+            g_list = g_fast_np[s0:s1].tolist()
+        elif g_is_str_ext:
+            g_list = (g_ser if whole else g_ser.iloc[s0:s1]).tolist()
+        else:
+            g_list = _chunk_to_numpy(g_ser, s0, s1, whole).tolist()
         if mode == "np_real":
-            for gn, val_f in zip(g_chunk, vc.to_numpy(dtype=np.float64, copy=False).tolist()):
-                gi = name_to_idx.get(gn if type(gn) is str else str(gn))
-                if gi is not None and math.isfinite(val_f):
-                    yield gi, val_f
+            assert v_fast_np is not None
+            v_list = v_fast_np[s0:s1].tolist()
+            if g_str_direct:
+                for gn, val_f in zip(g_list, v_list):
+                    gi = _get(gn)
+                    if gi is not None and _isfinite(val_f):
+                        yield gi, val_f
+            else:
+                for gn, val_f in zip(g_list, v_list):
+                    gi = _get(gn if type(gn) is str else str(gn))
+                    if gi is not None and _isfinite(val_f):
+                        yield gi, val_f
         elif mode == "ext_real":
-            for gn, val_f in zip(g_chunk, vc.to_numpy(dtype=np.float64, na_value=np.nan).tolist()):
-                gi = name_to_idx.get(gn if type(gn) is str else str(gn))
-                if gi is not None and math.isfinite(val_f):
+            vc = v_ser if whole else v_ser.iloc[s0:s1]
+            v_list = vc.to_numpy(dtype=np.float64, na_value=np.nan).tolist()
+            for gn, val_f in zip(g_list, v_list):
+                gi = _get(gn if type(gn) is str else str(gn))
+                if gi is not None and _isfinite(val_f):
                     yield gi, val_f
         elif mode == "cat":
             assert cat_vals is not None
-            for gn, c in zip(g_chunk, vc.cat.codes.to_numpy(copy=False).tolist()):
-                gi = name_to_idx.get(gn if type(gn) is str else str(gn))
+            vc = v_ser if whole else v_ser.iloc[s0:s1]
+            for gn, c in zip(g_list, vc.cat.codes.to_numpy(copy=False).tolist()):
+                gi = _get(gn if type(gn) is str else str(gn))
                 if gi is None or c < 0:
                     continue
                 val_f = _coerce_real_scalar(
                     cat_vals[c], label, allow_bool=allow_bool, allow_empty_str=allow_empty_str,
                 )
-                if math.isfinite(val_f):
+                if _isfinite(val_f):
                     yield gi, val_f
         else:
-            v_chunk = _chunk_to_numpy(v_ser, s0, s1, whole)
-            for gn, raw_v in zip(g_chunk, v_chunk):
-                gi = name_to_idx.get(gn if type(gn) is str else str(gn))
+            v_list = _chunk_to_numpy(v_ser, s0, s1, whole).tolist()
+            for gn, raw_v in zip(g_list, v_list):
+                gi = _get(gn if type(gn) is str else str(gn))
                 if gi is None:
                     continue
                 val_f = _coerce_real_scalar(
                     raw_v, label, allow_bool=allow_bool, allow_empty_str=allow_empty_str,
                 )
-                if math.isfinite(val_f):
+                if _isfinite(val_f):
                     yield gi, val_f
 
 
@@ -402,13 +428,16 @@ def link_genes(
             if gcol and wcol:
                 g_ser = _first_col(nomos_grn, gcol)
                 w_ser = _first_col(nomos_grn, wcol)
+                max_w = [0.0] * G
                 for gi, val_f in _iter_matched_gene_scores(
                     g_ser, w_ser, name_to_idx, "GRN weight", allow_bool=True, allow_empty_str=True,
                 ):
                     av = -val_f if val_f < 0.0 else val_f
-                    v = math.log1p(av if av < 1.0 else 1.0)
-                    if v > log_grn[gi]:
-                        log_grn[gi] = v
+                    if av > max_w[gi]:
+                        max_w[gi] = av
+                for gi, av in enumerate(max_w):
+                    if av > 0.0:
+                        log_grn[gi] = math.log1p(av if av < 1.0 else 1.0)
 
     # 6. Differential expression / lfsr support (Isocline IsoclineResult or DataFrame)
     log_de = np.zeros(G, dtype=np.float64)

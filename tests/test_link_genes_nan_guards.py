@@ -406,3 +406,63 @@ def test_link_genes_grn_np_matrix_and_blank_string_weight():
             fm, pos, genes,
             nomos_grn=pd.DataFrame({"target": ["G2", "G1"], "weight": pd.Series(["0.8", "  "], dtype=object)}),
         )
+
+
+def test_link_genes_categorical_integer_keys_with_none_order_invariant():
+    """Integer pd.Categorical keys with None stay '1' (not '1.0') across >4,096-row chunks for INTAGLIO, DE, and GRN."""
+    fm, pos, genes = _fixture()
+    genes_num = genes.copy()
+    genes_num["gene_name"] = ["1", "2"]
+    base = _by_name(apsidal.link_genes(fm, pos, genes_num))
+    n_pad = 4500
+
+    # 1. INTAGLIO chrom & gene_name as integer pd.Categorical with None
+    int_ref_df = pd.DataFrame({
+        "chrom": [1] + [2] * n_pad,
+        "gene_name": [2] + [99] * n_pad,
+        "start": [104_000.0] + [1.0] * n_pad,
+        "end": [106_000.0] + [2.0] * n_pad,
+        "p_link": [0.85] + [0.1] * n_pad,
+    })
+    int_cat = pd.DataFrame({
+        "chrom": pd.Categorical([1, None] + [2] * (n_pad - 1)),
+        "gene_name": pd.Categorical([2, None] + [99] * (n_pad - 1)),
+        "start": [104_000.0] + [1.0] * n_pad,
+        "end": [106_000.0] + [2.0] * n_pad,
+        "p_link": [0.85] + [0.1] * n_pad,
+    })
+    int_cat_shuf = int_cat.iloc[::-1].reset_index(drop=True)
+    ref_int = _by_name(apsidal.link_genes(fm, pos, genes_num, chrom="chr1", intaglio_links=int_ref_df))
+    got_int = _by_name(apsidal.link_genes(fm, pos, genes_num, chrom="chr1", intaglio_links=int_cat))
+    got_int_shuf = _by_name(apsidal.link_genes(fm, pos, genes_num, chrom="chr1", intaglio_links=int_cat_shuf))
+    assert np.isclose(got_int["2"], ref_int["2"])
+    assert np.isclose(got_int_shuf["2"], ref_int["2"])
+    assert got_int["2"] > base["2"] + 0.01
+
+    # 2. isocline_de gene as integer pd.Categorical with None
+    de_ref_df = pd.DataFrame({"gene": [2] + [99] * n_pad, "lfsr": [0.05] + [0.5] * n_pad})
+    de_cat = pd.DataFrame({
+        "gene": pd.Categorical([2, None] + [99] * (n_pad - 1)),
+        "lfsr": [0.05] + [0.5] * n_pad,
+    })
+    de_cat_shuf = de_cat.iloc[::-1].reset_index(drop=True)
+    ref_de = _by_name(apsidal.link_genes(fm, pos, genes_num, isocline_de=de_ref_df))
+    got_de = _by_name(apsidal.link_genes(fm, pos, genes_num, isocline_de=de_cat))
+    got_de_shuf = _by_name(apsidal.link_genes(fm, pos, genes_num, isocline_de=de_cat_shuf))
+    assert np.isclose(got_de["2"], ref_de["2"])
+    assert np.isclose(got_de_shuf["2"], ref_de["2"])
+    assert got_de["2"] > base["2"] + 0.01
+
+    # 3. nomos_grn target as integer pd.Categorical with None
+    grn_ref_df = pd.DataFrame({"target": [2] + [99] * n_pad, "weight": [0.85] + [0.1] * n_pad})
+    grn_cat = pd.DataFrame({
+        "target": pd.Categorical([2, None] + [99] * (n_pad - 1)),
+        "weight": [0.85] + [0.1] * n_pad,
+    })
+    grn_cat_shuf = grn_cat.iloc[::-1].reset_index(drop=True)
+    ref_grn = _by_name(apsidal.link_genes(fm, pos, genes_num, nomos_grn=grn_ref_df))
+    got_grn = _by_name(apsidal.link_genes(fm, pos, genes_num, nomos_grn=grn_cat))
+    got_grn_shuf = _by_name(apsidal.link_genes(fm, pos, genes_num, nomos_grn=grn_cat_shuf))
+    assert np.isclose(got_grn["2"], ref_grn["2"])
+    assert np.isclose(got_grn_shuf["2"], ref_grn["2"])
+    assert got_grn["2"] > base["2"] + 0.01
