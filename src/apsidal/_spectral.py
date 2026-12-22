@@ -6,6 +6,7 @@ from functools import lru_cache
 import math
 import os
 import sys
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +21,7 @@ from . import _native
 _EIGH_CACHE_MAX_BYTES = 512 * 1024 * 1024  # 512 MiB byte budget
 _EIGH_CACHE_BYTES = 0
 _EIGH_CACHE: OrderedDict[tuple[Any, ...], tuple[int, "SpectralLD"]] = OrderedDict()
+_EIGH_CACHE_LOCK = threading.Lock()
 
 _DENSE_MAX_P = 32768
 _SPARSE_MEM_SHARE = 0.25                  # Max share of measured available RAM for sparse Block-Krylov workspace
@@ -488,8 +490,9 @@ def _check_cuda_vram(p: int, n_dim: int, device: str | None) -> None:
 
 def clear_ld_cache() -> None:
     global _EIGH_CACHE_BYTES
-    _EIGH_CACHE.clear()
-    _EIGH_CACHE_BYTES = 0
+    with _EIGH_CACHE_LOCK:
+        _EIGH_CACHE.clear()
+        _EIGH_CACHE_BYTES = 0
 
 
 def _canonicalize_signs(U: np.ndarray, inplace: bool = False) -> np.ndarray:
@@ -517,6 +520,15 @@ def _canonicalize_signs(U: np.ndarray, inplace: bool = False) -> np.ndarray:
     return out
 
 
+def _cache_get(key: tuple[Any, ...]) -> SpectralLD | None:
+    with _EIGH_CACHE_LOCK:
+        cached = _EIGH_CACHE.get(key)
+        if cached is None:
+            return None
+        _EIGH_CACHE.move_to_end(key)
+        return cached[1]
+
+
 def _cache_put(key: tuple[Any, ...], spec: SpectralLD) -> None:
     global _EIGH_CACHE_BYTES
     nbytes = int(
@@ -528,11 +540,16 @@ def _cache_put(key: tuple[Any, ...], spec: SpectralLD) -> None:
         + (spec.u2_row_sum.nbytes if spec.u2_row_sum is not None else 0)
         + (spec.r2_diag.nbytes if spec.r2_diag is not None else 0)
     )
-    while len(_EIGH_CACHE) >= 2 and (_EIGH_CACHE_BYTES + nbytes) > _EIGH_CACHE_MAX_BYTES:
-        _, (old_sz, _) = _EIGH_CACHE.popitem(last=False)
-        _EIGH_CACHE_BYTES -= old_sz
-    _EIGH_CACHE[key] = (nbytes, spec)
-    _EIGH_CACHE_BYTES += nbytes
+    with _EIGH_CACHE_LOCK:
+        # Concurrent misses on one LD matrix each store the same key: release the entry being replaced.
+        replaced = _EIGH_CACHE.pop(key, None)
+        if replaced is not None:
+            _EIGH_CACHE_BYTES -= replaced[0]
+        while len(_EIGH_CACHE) >= 2 and (_EIGH_CACHE_BYTES + nbytes) > _EIGH_CACHE_MAX_BYTES:
+            _, (old_sz, _) = _EIGH_CACHE.popitem(last=False)
+            _EIGH_CACHE_BYTES -= old_sz
+        _EIGH_CACHE[key] = (nbytes, spec)
+        _EIGH_CACHE_BYTES += nbytes
 
 
 def _single_variant_spectral_ld(
@@ -567,10 +584,9 @@ def _prepare_factored_ld(R: FactoredLD, device: str | None = None) -> SpectralLD
     want_cuda_key = (device == "cuda") or (device in (None, "auto") and n_ref >= 1024)
     digest = hashlib.blake2b(R.X.ravel().view(np.uint8), digest_size=16).digest()
     key = ("factored", n_ref, p, want_cuda_key, digest)
-    cached = _EIGH_CACHE.get(key)
+    cached = _cache_get(key)
     if cached is not None:
-        _EIGH_CACHE.move_to_end(key)
-        return cached[1]
+        return cached
 
     if p == 1:
         spec = _single_variant_spectral_ld(ld_op=R, thin_arrays=True)
@@ -1088,10 +1104,9 @@ def _prepare_operator_ld(
         h.update(R_sym.indices.view(np.uint8))
         h.update(R_sym.indptr.view(np.uint8))
         key = ("sparse", p, int(R_sym.nnz), max_rank, h.digest())
-        cached = _EIGH_CACHE.get(key)
+        cached = _cache_get(key)
         if cached is not None:
-            _EIGH_CACHE.move_to_end(key)
-            return cached[1]
+            return cached
         op_use: Any = R_sym
         R_abs = R_sym.copy()
         R_abs.data = np.abs(R_abs.data)
@@ -1330,10 +1345,9 @@ def prepare_spectral_ld(
     want_cuda_key = (device == "cuda") or (device in (None, "auto") and p >= 1024)
     digest = hashlib.blake2b(R_c.ravel().view(np.uint8), digest_size=16).digest()
     key = (p, want_cuda_key, digest)
-    cached = _EIGH_CACHE.get(key)
+    cached = _cache_get(key)
     if cached is not None:
-        _EIGH_CACHE.move_to_end(key)
-        return cached[1]
+        return cached
 
     R_sym = 0.5 * (R_c + R_c.T)
     np.fill_diagonal(R_sym, 1.0)
