@@ -511,13 +511,9 @@ def _extract_conditional_marginal_comps(
                 r_sq = spec.R * spec.R
                 var_comp = np.maximum((r_sq @ am2.T).T - rb_all * rb_all, 0.0)
             else:
-                var_comp = np.zeros((L, p), dtype=np.float64)
-                for l_i in range(L):
-                    nz = np.flatnonzero(q_alpha[l_i] > 1e-12)
-                    if nz.size > 0:
-                        cols = spec.columns(nz)
-                        e2 = (cols * cols) @ am2[l_i, nz]
-                        var_comp[l_i] = np.maximum(e2 - rb_all[l_i] * rb_all[l_i], 0.0)
+                am2_nz = np.where(q_alpha > 1e-12, am2, 0.0)
+                e2_all = spec.r_sq_matmat(am2_nz.T).T
+                var_comp = np.maximum(e2_all - rb_all * rb_all, 0.0)
             var_tot = np.sum(var_comp, axis=0)
         else:
             var_comp = None

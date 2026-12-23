@@ -103,11 +103,14 @@ class FactoredLD:
         if np.any(zero_mask):
             X_arr = X_arr.copy()
             X_arr[:, zero_mask] = 0.0
+            col_var = col_var.copy()
+            col_var[zero_mask] = 0.0
         self.X = X_arr
         self.n_ref = int(n_ref)
         self.p = int(p)
         self.shape = (self.p, self.p)
         self.zero_mask = zero_mask
+        self._col_var = col_var
 
     def rmatvec(self, v: np.ndarray) -> np.ndarray:
         v_arr = np.asarray(v, dtype=np.float64)
@@ -145,6 +148,58 @@ class FactoredLD:
         if np.any(same):
             sub[same] = 1.0
         return sub
+
+    def r_sq_matmat(self, V: np.ndarray) -> np.ndarray:
+        """Compute (R * R) @ V without materializing a dense p x p matrix."""
+        V_arr = np.asarray(V, dtype=np.float64)
+        if V_arr.ndim != 2 or V_arr.shape[0] != self.p:
+            raise ValueError(f"Expected V with shape ({self.p}, k), got {V_arr.shape}")
+        k = V_arr.shape[1]
+        out = np.zeros((self.p, k), dtype=np.float64)
+        if k == 0:
+            return out
+        tile = 512
+        inv_n2 = 1.0 / float(self.n_ref * self.n_ref)
+        diag_fix = 1.0 - self._col_var * self._col_var
+        has_diag_fix = bool(np.any(diag_fix != 0.0))
+        for col_i in range(k):
+            w = V_arr[:, col_i]
+            nz = np.flatnonzero(w != 0.0)
+            if nz.size == 0:
+                continue
+            e2 = out[:, col_i]
+            # Exact FLOP comparison: Gram path 2*n^2*(|nz| + p) vs column-tiled path 2*n*p*|nz|.
+            if self.n_ref * (int(nz.size) + self.p) < self.p * int(nz.size):
+                G = np.zeros((self.n_ref, self.n_ref), dtype=np.float64)
+                if nz.size == self.p:
+                    for start in range(0, self.p, tile):
+                        end = min(start + tile, self.p)
+                        Xc = self.X[:, start:end]
+                        G += (Xc * w[start:end]) @ Xc.T
+                else:
+                    for start in range(0, nz.size, tile):
+                        sl = nz[start : start + tile]
+                        Xc = self.X[:, sl]
+                        G += (Xc * w[sl]) @ Xc.T
+                G *= inv_n2
+                for start in range(0, self.p, tile):
+                    end = min(start + tile, self.p)
+                    Xc = self.X[:, start:end]
+                    gx = G @ Xc
+                    gx *= Xc
+                    e2[start:end] = np.sum(gx, axis=0)
+                if has_diag_fix:
+                    if nz.size == self.p:
+                        e2 += diag_fix * w
+                    else:
+                        e2[nz] += diag_fix[nz] * w[nz]
+            else:
+                for start in range(0, nz.size, tile):
+                    sl = nz[start : start + tile]
+                    cols = self.columns(sl)
+                    np.square(cols, out=cols)
+                    e2 += cols @ w[sl]
+        return out
 
 
 def _is_sparse_ld(R: Any) -> bool:
@@ -221,6 +276,49 @@ class SpectralLD:
             return np.asarray(op @ V_arr, dtype=np.float64)
         if isinstance(op, LinearOperator):
             return np.asarray(op.matmat(V_arr), dtype=np.float64)
+        raise RuntimeError("SpectralLD has neither dense R nor matrix-free operator")
+
+    def r_sq_matmat(self, V: np.ndarray) -> np.ndarray:
+        """Compute (R * R) @ V without materializing a dense p x p matrix for matrix-free LD."""
+        V_arr = np.asarray(V, dtype=np.float64)
+        if V_arr.ndim != 2 or V_arr.shape[0] != self.p:
+            raise ValueError(f"Expected V with shape ({self.p}, k), got {V_arr.shape}")
+        if self.R is not None:
+            return (self.R * self.R) @ V_arr
+        op = self._ld_op
+        if isinstance(op, FactoredLD):
+            return op.r_sq_matmat(V_arr)
+        if _is_sparse_ld(op):
+            if (sp.isspmatrix_csr(op) or isinstance(op, sp.csr_array)) and getattr(op, "has_canonical_format", False):
+                op_sq = sp.csr_matrix(
+                    (op.data * op.data, op.indices, op.indptr),
+                    shape=op.shape,
+                    copy=False,
+                )
+            else:
+                op_sq = op.multiply(op)
+            return np.asarray(op_sq @ V_arr, dtype=np.float64)
+        if isinstance(op, LinearOperator):
+            k = V_arr.shape[1]
+            out = np.zeros((self.p, k), dtype=np.float64)
+            if k == 0:
+                return out
+            nz_union = np.flatnonzero(np.any(V_arr != 0.0, axis=1))
+            if nz_union.size == 0:
+                return out
+            e = np.zeros(self.p, dtype=np.float64)
+            for j in nz_union:
+                e[j] = 1.0
+                col = np.array(op.matvec(e), dtype=np.float64, copy=True).ravel()
+                e[j] = 0.0
+                np.clip(col, -1.0, 1.0, out=col)
+                col[j] = 1.0
+                np.square(col, out=col)
+                w_j = V_arr[j, :]
+                for col_i in range(k):
+                    if w_j[col_i] != 0.0:
+                        out[:, col_i] += col * w_j[col_i]
+            return out
         raise RuntimeError("SpectralLD has neither dense R nor matrix-free operator")
 
     def columns(self, idx: np.ndarray | list[int]) -> np.ndarray:
