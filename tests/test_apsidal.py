@@ -3056,6 +3056,44 @@ def test_v010_r2_lanczos_post_c0_mismatch_parity():
     assert float(np.max(np.abs(r_p.pip[inv] - r_sp.pip))) < 1e-10
 
 
+def test_lanczos_phase1_noise_fit_keeps_nuisance_tau2_like_dense():
+    # Init/Phase 1 must fit tau2*lam^2 as a nuisance term on the Lanczos route too. Without it, causal
+    # signal inflates the noise floor and Phase 2 books two of these four signals as tau2_inf.
+    import scipy.linalg as sla
+    import scipy.sparse as sp
+    from apsidal._spectral import clear_ld_cache, prepare_spectral_ld
+
+    p, bw = 2900, 12
+    lag = np.arange(bw)
+    c = 0.8 * 0.95**lag * (1.0 - lag / bw)
+    c[0] = 1.0
+    offs = range(1 - bw, bw)
+    R = sp.csr_matrix(sp.diags([np.full(p - abs(k), c[abs(k)]) for k in offs], list(offs), shape=(p, p)))
+    ch = sla.cholesky_banded(np.repeat(c[:, None], p, axis=1), lower=True)
+    L = sp.diags([ch[k, : p - k] for k in range(bw)], [-k for k in range(bw)], shape=(p, p), format="csr")
+
+    # Six causal variants on a weak polygenic background, z ~ N(R b, R).
+    g = np.random.default_rng(17)
+    causal = np.sort(g.choice(np.arange(20, p - 20, 60), 6, replace=False))
+    b = np.zeros(p)
+    b[causal] = 5.5 * g.choice([-1, 1], 6)
+    b += 0.1 * g.standard_normal(p)
+    z = R @ b + L @ g.standard_normal(p)
+
+    clear_ld_cache()
+    assert prepare_spectral_ld(R, n_threads=2).is_lanczos
+    r_sp = apsidal.finemap(z, R, n_threads=2)
+    clear_ld_cache()
+    r_dn = apsidal.finemap(z, R.toarray(), n_threads=2)
+    clear_ld_cache()
+
+    cs_sp = [set(cs["indices"]) for cs in r_sp.credible_sets]
+    assert len(cs_sp) == len(r_dn.credible_sets) == 4
+    assert all(cs & set(causal) for cs in cs_sp)
+    assert float(np.max(np.abs(r_sp.pip - r_dn.pip))) < 0.01
+    assert abs(r_sp.tau2_inf - r_dn.tau2_inf) < 1e-3
+
+
 def test_v010_r2_linear_operator_full_rank_no_trim_ties_crash():
     # Full-rank LinearOperator at p=2,600 finishes cleanly via exact dense crossover without _trim_ties IndexError.
     import scipy.sparse as sp
