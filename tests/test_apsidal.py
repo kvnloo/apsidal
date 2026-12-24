@@ -3057,8 +3057,8 @@ def test_v010_r2_lanczos_post_c0_mismatch_parity():
 
 
 def test_lanczos_phase1_noise_fit_keeps_nuisance_tau2_like_dense():
-    # Init/Phase 1 must fit tau2*lam^2 as a nuisance term on the Lanczos route too. Without it, causal
-    # signal inflates the noise floor and Phase 2 books two of these four signals as tau2_inf.
+    # Init/Phase 1 must fit tau2*lam^2 as a nuisance term on the Lanczos route too; otherwise
+    # unmodeled causal signal inflates the noise floor and Phase 2 absorbs signals into tau2_inf.
     import scipy.linalg as sla
     import scipy.sparse as sp
     from apsidal._spectral import clear_ld_cache, prepare_spectral_ld
@@ -3071,8 +3071,6 @@ def test_lanczos_phase1_noise_fit_keeps_nuisance_tau2_like_dense():
     R = sp.csr_matrix(sp.diags([np.full(p - abs(k), c[abs(k)]) for k in offs], list(offs), shape=(p, p)))
     ch = sla.cholesky_banded(np.repeat(c[:, None], p, axis=1), lower=True)
     L = sp.diags([ch[k, : p - k] for k in range(bw)], [-k for k in range(bw)], shape=(p, p), format="csr")
-
-    # Six causal variants on a weak polygenic background, z ~ N(R b, R).
     g = np.random.default_rng(17)
     causal = np.sort(g.choice(np.arange(20, p - 20, 60), 6, replace=False))
     b = np.zeros(p)
@@ -3092,6 +3090,28 @@ def test_lanczos_phase1_noise_fit_keeps_nuisance_tau2_like_dense():
     assert all(cs & set(causal) for cs in cs_sp)
     assert float(np.max(np.abs(r_sp.pip - r_dn.pip))) < 0.01
     assert abs(r_sp.tau2_inf - r_dn.tau2_inf) < 1e-3
+
+
+def test_fit_spectral_basis_is_decoupled_newton_polish_precision():
+    # Projected exact Newton polish removes O(sqrt(ftol)) ~ 1e-8 L-BFGS-B parameter jitter.
+    from apsidal._spectral import fit_spectral_basis_is_decoupled
+
+    g = np.random.default_rng(2026)
+    ld, wd = np.geomspace(0.05, 8.0, 48), np.full(48, 2829.0 / 48.0)
+    q_terms = []
+    for _ in range(12):
+        lq = np.geomspace(0.05, 8.0, 32) * g.uniform(0.95, 1.05, 32)
+        q_terms.append((lq, (2829.0 / 384.0) * (0.08 + 1.12 * lq + 0.015 * lq * lq) * g.uniform(0.7, 1.3, 32)))
+    ref = fit_spectral_basis_is_decoupled(ld, wd, q_terms, p_tot=2829.0)
+    spread = max(
+        float(np.max(np.abs(fit_spectral_basis_is_decoupled(
+            ld, wd,
+            [(q_terms[k][0], q_terms[k][1] * (1.0 + g.normal(0.0, 1e-15, q_terms[k][1].shape))) for k in g.permutation(len(q_terms))],
+            p_tot=2829.0,
+        ) - ref)))
+        for _ in range(10)
+    )
+    assert spread < 1e-12
 
 
 def test_v010_r2_linear_operator_full_rank_no_trim_ties_crash():
