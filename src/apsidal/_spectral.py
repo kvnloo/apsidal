@@ -1878,13 +1878,12 @@ def fit_spectral_basis_is_decoupled(
 
         def _polish(x_in: np.ndarray) -> tuple[np.ndarray, float]:
             # L-BFGS-B stops on ftol (~1e-15), leaving O(sqrt(ftol)) ~ 1e-8 parameter jitter;
-            # polish with projected exact Newton (matching fit_spectral_basis_is) to ||g_free|| < 1e-13.
+            # polish with projected exact Newton (iteration cap and step rule of fit_spectral_basis_is) to the same 1e-13 gtol.
             xv = np.clip(x_in.astype(np.float64, copy=True), lb_a, ub_a)
             f_cur, g_cur = fg(xv)
-            for _ in range(15):
+            for _ in range(30 if use_res else 25):
                 fidx = _free(xv, g_cur)
-                g_norm = max((abs(float(g_cur[i])) for i in fidx), default=0.0)
-                if not fidx or g_norm < 1e-13:
+                if not fidx or max(abs(float(g_cur[i])) for i in fidx) < 1e-13:
                     break
                 gt = tuple(float(v) for v in g_cur)
                 sf = _solve_spd_small(_hess(xv, False), gt, fidx)
@@ -1899,11 +1898,11 @@ def fit_spectral_basis_is_decoupled(
                 while alpha > 1e-8:
                     xn = np.clip(xv + alpha * step, lb_a, ub_a)
                     fn, gn = fg(xn)
-                    if math.isfinite(fn) and np.all(np.isfinite(gn)):
-                        g_n = max((abs(float(gn[i])) for i in _free(xn, gn)), default=0.0)
-                        if fn < f_cur or (fn <= f_cur + 1e-15 * max(1.0, abs(f_cur)) and g_n < 0.5 * g_norm):
-                            xv, f_cur, g_cur, accepted = xn, fn, gn, True
-                            break
+                    if np.all(np.isfinite(gn)) and (
+                        fn <= f_cur - 1e-15 or (fn <= f_cur + 1e-14 * max(1.0, abs(f_cur)) and float(np.max(np.abs(xn - xv))) < 1e-7)
+                    ):
+                        xv, f_cur, g_cur, accepted = xn, fn, gn, True
+                        break
                     alpha *= 0.5
                 if not accepted:
                     break
