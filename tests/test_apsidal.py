@@ -3114,6 +3114,23 @@ def test_fit_spectral_basis_is_decoupled_newton_polish_precision():
     assert spread < 1e-12
 
 
+def test_fit_spectral_basis_is_decoupled_polish_converges_like_dense():
+    # Needs both the 30-iteration cap and the step rule of fit_spectral_basis_is.
+    from apsidal._spectral import fit_spectral_basis_is_decoupled
+
+    g = np.random.default_rng(674)
+    lam, wd = np.geomspace(0.2, 3.0, 24), np.full(24, 2829.0 / 24.0)
+    q_terms = []
+    for _ in range(6):
+        lq = lam * g.uniform(0.95, 1.05, 24)
+        q_terms.append((lq, (2829.0 / 144.0) * (0.01 + 1.12 * lq + 0.015 * lq * lq) * g.uniform(0.4, 1.6, 24)))
+    ref = fit_spectral_basis_is_decoupled(lam, wd, q_terms, p_tot=2829.0)
+    for _ in range(10):
+        jittered = [(q_terms[k][0], q_terms[k][1] * (1.0 + g.normal(0.0, 1e-15, 24))) for k in g.permutation(6)]
+        fit = fit_spectral_basis_is_decoupled(lam, wd, jittered, p_tot=2829.0)
+        assert float(np.max(np.abs(np.subtract(fit, ref)))) < 1e-12
+
+
 def test_v010_r2_linear_operator_full_rank_no_trim_ties_crash():
     # Full-rank LinearOperator at p=2,600 finishes cleanly via exact dense crossover without _trim_ties IndexError.
     import scipy.sparse as sp
