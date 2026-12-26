@@ -871,7 +871,7 @@ def _corruption_estep(
     if p <= 2:
         return z.copy(), zeros, zeros
 
-    U, lam = spec.U, spec.lam
+    lam = spec.lam
     s_eff = max(s_rob, 2e-3)
     d = spectral_variance(lam, sigma2, s_eff, 0.0)
     inv_d = 1.0 / d
@@ -1069,24 +1069,19 @@ def _compute_expected_spectral_energy_thin(
     q_active: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray | None]:
     """Compute expected spectral energy on explicit modes plus exact implicit tail energy."""
-    if spec.is_block_diag:
-        m_len = lam.shape[0]
-        ub_sum = np.zeros(m_len, dtype=np.float64)
-        var_sum = np.zeros(m_len, dtype=np.float64)
-        for idx_c, (alpha, mu, mu2) in enumerate(zip(alphas, mus, mu2s)):
-            ql = 1.0 if q_active is None else float(q_active[idx_c])
-            if ql <= 0.0:
-                continue
-            ub_l = ubs[idx_c] if ubs is not None else (ql * spec.ut_sparse_matvec(alpha, mu))
-            eb2_l = spec.u2_weighted_sum(alpha, mu2, ql=ql)
-            ub_sum += ub_l
-            var_sum += np.maximum(0.0, eb2_l - ub_l * ub_l)
-        ur = uz - lam * ub_sum
-        q = ur * ur + (lam * lam) * var_sum
-    else:
-        q, ur = _compute_expected_spectral_energy(
-            spec.U, spec.U2, lam, uz, alphas, mus, mu2s, ubs=ubs, q_active=q_active
-        )
+    m_len = lam.shape[0]
+    ub_sum = np.zeros(m_len, dtype=np.float64)
+    var_sum = np.zeros(m_len, dtype=np.float64)
+    for idx_c, (alpha, mu, mu2) in enumerate(zip(alphas, mus, mu2s)):
+        ql = 1.0 if q_active is None else float(q_active[idx_c])
+        if ql <= 0.0:
+            continue
+        ub_l = ubs[idx_c] if ubs is not None else (ql * spec.ut_sparse_matvec(alpha, mu))
+        eb2_l = spec.u2_weighted_sum(alpha, mu2, ql=ql)
+        ub_sum += ub_l
+        var_sum += np.maximum(0.0, eb2_l - ub_l * ub_l)
+    ur = uz - lam * ub_sum
+    q = ur * ur + (lam * lam) * var_sum
     if not spec.is_thin:
         return q, ur, 0.0, None
     lt_eff = spec.lam_tail if lam_hat_tail is None else float(lam_hat_tail)
@@ -1529,7 +1524,7 @@ def _run_ibss_fit(
     use_native_ser: bool | None = None,
 ) -> dict[str, Any]:
     """Run two-phase dynamic IBSS: greedy growth under lp_init, then joint refinement under lp_full."""
-    U, U2, lam = spec.U, spec.U2, spec.lam
+    lam = spec.lam
     ser_nat = use_native if use_native_ser is None else bool(use_native_ser)
     sigma2 = float(sigma2_init)
     s_mis = float(s_init)
@@ -3742,7 +3737,7 @@ def _solve_single_locus(
         )
 
     spec = prepare_spectral_ld(R_raw, device=device, n_threads=nt)
-    U, U2, lam = spec.U, spec.U2, spec.lam
+    lam = spec.lam
 
     if log_pi is None:
         lp = np.full(p, -math.log(p), dtype=np.float64)

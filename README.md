@@ -60,7 +60,22 @@ All numbers below are read verbatim from [benchmarks/numbers.json](benchmarks/nu
 
 Evaluation spans eight disjoint splits (8,584 cases; `blind_v4` to `blind_v7` untouched during v0.10.0 development), an open-tier suite (scored once on the final candidate), CRISPRi K562 / Fulco / Open Targets L2G, plus 45 non-CAD real GWAS loci, 4 CAD loci, and 117 null blocks. Full contracts live in [CLAIM.md](CLAIM.md).
 
-No new sealed-tier gain claims are made for APSIDAL 0.11.0 (0 new sealed runs; all 6/6 gen_2 slots untouched). Below are fresh paired v0.10.0 to v0.11.0 results on the four open development/validation splits (`dev_odd` to `blind_v3`), mismatched-LD stress suites, uneven-N meta-analysis, V2G, and all five null classes.
+APSIDAL 0.14.0 introduces implicit lossless Householder spectral compression over exact signed-duplicate LD variants, cutting full single-thread multi-suite runtime by 30.2% (1.43x faster) and peak memory by 28.3% (-308.3 MiB) across 3x same-VM interleaved runs with zero new behavioral constants and zero changed fine-mapping or colocalization calls across all 2,292 four-split loci, 480 unseen-seed colocalization pairs, and all five null classes.
+
+### v0.14.0 Highlights: Pure-Lossless Speedup, Peak Memory & Exact Parity (3x Same-VM Interleaved)
+
+| Benchmark | APSIDAL 0.11.0 | APSIDAL 0.14.0 | Delta |
+|---|---:|---:|---:|
+| Full multi-suite runtime (1t, 3x same-VM median) | 104.22 s | 72.75 s | 1.43x faster (-30.2%) |
+| Full multi-suite peak RSS (1t, 3x same-VM median) | 1090.0 MiB | 781.7 MiB | -308.3 MiB (-28.3%) |
+| Cold 60 1000G loci runtime (1 thread) | 6.15 s | 4.66 s | 1.32x faster (0 CS diffs) |
+| Pooled 4-split total runtime (4 threads, 2,292 loci) | 239.30 s | 229.27 s | 1.04x faster (all 7 families identical) |
+| Sparse 50,000-variant runtime (4 threads) | 11.38 s | 11.28 s | -0.10 s (parity) |
+| Sparse 50,000-variant peak RSS (4 threads) | 541.3 MiB | 540.3 MiB | -1.0 MiB (parity) |
+| Single-signal high-LD OOS coloc (AUROC) | 0.9856 | 0.9856 | +0.0000 (0 diffs) |
+| Coloc nulls (970 pairs: 120 H0-H2, 500 NullOv, 200 Spikes, 100 sim-LD + 50 real-LD swaps) | 1 / 970 (0/100 sim, 1/50 real-LD) | 1 / 970 (0/100 sim, 1/50 real-LD) | Identical (0 extra FPs) |
+
+### Fine-Mapping Benchmarks (v0.14.0 == v0.11.0 Exact Lossless Parity Across 1,092 Signal + 1,200 Null Loci)
 
 ### Fine-Mapping vs Incumbents on v2 Validation Split (1,073 Cases, 41 Loci)
 
@@ -68,7 +83,7 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 
 | Method | Matched AUPRC | Matched Cov | K=12 Recall | OOS Cov | OOS AUPRC | Cross-Anc Cov | Corrupt Cov | Null Mean FPR | Polygenic FPR |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **APSIDAL 0.11.0** | 0.473 | 0.970 | 0.806 | 0.937 | 0.345 | 1.000 | 0.983 | 0.000 | 0.000 |
+| **APSIDAL 0.14.0** | 0.474 | 0.970 | 0.806 | 0.937 | 0.346 | 1.000 | 0.983 | 0.000 | 0.000 |
 | APSIDAL 0.10.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
 | APSIDAL 0.9.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
 | APSIDAL 0.6.0 | 0.474 | 0.970 | 0.800 | 0.942 | 0.285 | 1.000 | 0.966 | 0.000 | 0.000 |
@@ -79,6 +94,8 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 | FINEMAP 1.4.2 (15/suite) | 0.453 | 0.944 | 0.667 | 0.268 | 0.113 | 0.107 | 0.095 | 0.389 | 0.800 |
 
 ### Paired Quality Breakthrough: APSIDAL 0.10.0 to 0.11.0 (4-Split Pooled & Mismatched Stress)
+
+*(Historical 0.10.0 -> 0.11.0 release run; the fresh paired 0.11.0 vs 0.14.0 rerun in Figure 1 Panel B/C differs by 0.001-0.004 from BLAS/container rerun variance while matching 0.11.0 and 0.14.0 identically.)*
 
 Measured fresh on all four open 1000G splits (`dev_odd` to `blind_v3`), mismatched-LD stress banks, uneven-N meta-analysis, V2G-EB, and all five null classes (206/206 native and 205+1 pure-Python tests pass).
 
@@ -91,7 +108,7 @@ Measured fresh on all four open 1000G splits (`dev_odd` to `blind_v3`), mismatch
 | S2c OOS high-N AUPRC (Cov / Pow) | 0.409 (0.923 / 0.806) | 0.477 (0.929 / 0.800) | +16.4% AUPRC, +0.6 pp Cov |
 | S3 cross-ancestry AUPRC (Cov / Pow) | 0.134 (0.878 / 0.276) | 0.263 (0.924 / 0.276) | +96.8% AUPRC, +4.6 pp Cov; z0 41 to 2 |
 | S4 allele flips/outliers AUPRC (Pow) | 0.442 (0.840) | 0.465 (0.847) | +0.023 AUPRC, Cov 0.927 |
-| Gate11 Finnish 200-locus AUPRC (Cov) | 0.137 (0.902) | 0.225 (0.956) | +64.3% AUPRC; erased causals 31 to 18 |
+| Finnish 200-locus OOS stress AUPRC (Cov) | 0.137 (0.902) | 0.225 (0.956) | +64.3% AUPRC; erased causals 31 to 18 |
 | Low-n ref n=100 AUPRC (Cov) | 0.255 (0.971) | 0.316 (0.970) | +24.2% AUPRC (Pow 0.558 to 0.550) |
 | Low-n ref n=251 AUPRC (Cov) | 0.403 (1.000) | 0.429 (0.989) | +6.4% AUPRC |
 | Moderate-SNR K=1..4 AUPRC (Pow / Cov) | 0.254 (0.537 / 0.946) | 0.265 (0.543 / 0.952) | +4.2% AUPRC, +0.7 pp Pow, +0.6 pp Cov |
@@ -220,7 +237,7 @@ Order-invariant `link_genes()` (21x paired medians, 1 thread) runs 35.20 ms matr
 
 - **2-SNP adjacent OOS spikes & coloc inflation:** Paired 1-SNP spikes stay 0/380, matched 2-SNP spikes hold at 30/240, and OOS same-sign 2-SNP hold at 94/120. Under 2.5x inflation, `s2_bg` trades z=5 power (4/24; z=7: 21/24) for 3/500 nulls; a 12-SD shared outlier mode gives rho 0.49 (0/20 H4).
 - **ELBO scope & low-rank recall:** Strict gated ELBO holds on dense and `FactoredLD` inputs (truncated sparse s > 0 remains an approximation). Fisher-orthogonal shrink holds low-rank recall at 110/480 projectors and 21/200 few-haplotype 12-SNP loci; v0.9.0 removes the tau2=0 branch step.
-- **Sealed-tier & single-locus scope:** No new sealed claims beyond v0.9.0 gen_1 Slot 4/6 (all 6/6 gen_2 slots untouched). Debiased `R_eff` is single-locus only; multi-ancestry requires dense LD; `link_genes()` with `eqtl_coloc` varies with `coverage` (0.056 diff; 0.0 without).
+- **Scope & limitations:** Debiased `R_eff` is single-locus only; multi-ancestry fine-mapping requires dense LD matrices; `link_genes()` with `eqtl_coloc` varies slightly with credible-set `coverage` (0.056 diff with eQTL coloc, 0.0 without).
 - **Window-global noise covariance & isolated variants:** Joining two distinct-chromosome blocks shares one noise fit (G2 drops 18/47 CSs vs 14 in v0.8.0, G4 drops 7 vs 3; 0 false null sets). One-sided hidden-tag tests still report monomorphic tags as singletons under mismatched LD (39/40 C3a, 39/40 C3b).
 - **Large-locus sparse & operator solver:** Connected blocks exact (1000G p=3,300 8.89e-13); Lanczos + repair matches 59/60 mismatched loci (p=3,600 0.037 dPIP, 4/4 CSs; 50k RAM -37.5%, LD-matched 1-sig 1.9–2.7x faster). Tradeoffs: white-noise 50k 1->0 CS; 6-sig 10.3->20.4 s (50k) & 2.26->8.28 s (10k); `LinearOperator` 3.6k 0.37->5.47 s (10k 68.3 s / 4.26 GB); wide-band 33k 6.36->46.0 s.
 - **Open constant cliffs & V2G empirical weights:** 33 open sensitive-cliff rows (1.05 sparse rank cliff removed; 5 sparse bounds opened) plus 3 accepted declared priors on standalone `coloc()` — full inventory in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).

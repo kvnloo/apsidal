@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import hashlib
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import math
 import warnings
 import os
@@ -868,9 +868,9 @@ def _cache_put(key: tuple[Any, ...], spec: SpectralLD) -> None:
     global _EIGH_CACHE_BYTES
     nbytes = int(
         (spec.R.nbytes if spec.R is not None else 0)
-        + spec.U.nbytes
-        + spec.U2.nbytes
+        + (2 * spec.p * spec.p * 8 if isinstance(spec, _AliasSpectralLD) else (spec.U.nbytes + spec.U2.nbytes))
         + spec.lam.nbytes
+        + (spec.group_op.nbytes if isinstance(spec, _AliasSpectralLD) else 0)
         + spec.is_isolated.nbytes
         + (spec.u2_row_sum.nbytes if spec.u2_row_sum is not None else 0)
         + (spec.r2_diag.nbytes if spec.r2_diag is not None else 0)
@@ -2385,6 +2385,228 @@ def _prepare_operator_ld(
     return spec
 
 
+
+@dataclass(frozen=True)
+class _ExactAliasReflection:
+    """Lossless Householder quotient operator for exact signed-duplicate LD equivalence classes."""
+    principal: np.ndarray
+    contrast: np.ndarray
+    destination: np.ndarray
+    group: np.ndarray
+    axis: np.ndarray
+    alias: np.ndarray
+    hsign: np.ndarray
+    hloc: np.ndarray
+    V: np.ndarray
+    V2: np.ndarray
+
+    def apply(self, x: np.ndarray, square: bool = False) -> np.ndarray:
+        g = self.group
+        h = self.hloc
+        s = self.destination
+        if square:
+            b = x[self.contrast]
+            a = self.V2 @ x[self.principal]
+            y = a[g] + (h * h) * np.bincount(self.alias, weights=b, minlength=len(self.V))[g]
+            y[s] += (1.0 - 2.0 * h[s]) * b
+            return y
+        b = x[self.contrast] * self.hsign
+        a = self.V @ x[self.principal]
+        y = a[g] - h * np.bincount(self.alias, weights=b, minlength=len(self.V))[g]
+        y[s] += b
+        return self.axis * y
+
+    def inverse(self, y: np.ndarray, square: bool = False) -> np.ndarray:
+        g = self.group
+        h = self.hloc
+        s = self.destination
+        out = np.empty(len(g), dtype=np.float64)
+        if square:
+            out[self.principal] = self.V2.T @ np.bincount(g, weights=y, minlength=len(self.V))
+            out[self.contrast] = (1.0 - 2.0 * h[s]) * y[s] + np.bincount(g, weights=h * h * y, minlength=len(self.V))[self.alias]
+        else:
+            u = y * self.axis
+            out[self.principal] = self.V.T @ np.bincount(g, weights=u, minlength=len(self.V))
+            out[self.contrast] = (u[s] - np.bincount(g, weights=h * u, minlength=len(self.V))[self.alias]) * self.hsign
+        return out
+
+    @property
+    def nbytes(self) -> int:
+        return sum(int(v.nbytes) for v in vars(self).values())
+
+    def row(self, j: int) -> np.ndarray:
+        """Compute one row of the complete orthogonal transform U[j, :] in O(p) without materializing U."""
+        g = self.group[j]
+        w = self.destination
+        a = np.empty(len(self.group), dtype=np.float64)
+        a[self.principal] = self.V[g]
+        a[self.contrast] = ((w == j) - self.hloc[j] * (self.alias == g)) * self.hsign
+        return a * self.axis[j]
+
+    def expand(self) -> np.ndarray:
+        """Materialize full orthogonal U on demand (not called during standard solves)."""
+        p = len(self.group)
+        U = np.empty((p, p), dtype=np.float64)
+        n = self.destination
+        tiles = max(1, (1 << 20) // max(p * U.itemsize, 1))
+        for lo in range(0, p, tiles):
+            sl = slice(lo, lo + tiles)
+            w = U[sl]
+            g = self.group[sl]
+            w[:, self.principal] = self.V[g]
+            w[:, self.contrast] = -self.hloc[sl, None] * (g[:, None] == self.alias)
+            w *= self.axis[sl, None]
+        U[n, self.contrast] += self.axis[n]
+        U[:, self.contrast] *= self.hsign
+        return U
+
+
+@dataclass(frozen=True)
+class _AliasSpectralLD(SpectralLD):
+    """Exact dense SpectralLD with lazy U/U2 and lossless implicit Householder matvecs."""
+    group_op: _ExactAliasReflection | None = None
+
+    def __post_init__(self) -> None:
+        if self.group_op is None or self.p != len(self.group_op.group):
+            raise ValueError("missing or inconsistent exact-alias reflection")
+        for attr in ("U", "U2"):
+            if vars(self).get(attr) is None:
+                object.__delattr__(self, attr)
+
+    @cached_property
+    def U(self) -> np.ndarray:
+        assert self.group_op is not None
+        return self.group_op.expand()
+
+    @cached_property
+    def U2(self) -> np.ndarray:
+        return self.U * self.U
+
+    def u_row(self, j: int) -> np.ndarray:
+        assert self.group_op is not None
+        return self.group_op.row(j)
+
+    def u_matvec(self, x: np.ndarray) -> np.ndarray:
+        assert self.group_op is not None
+        return self.group_op.apply(x, False)
+
+    def u2_matvec(self, x: np.ndarray) -> np.ndarray:
+        assert self.group_op is not None
+        return self.group_op.apply(x, True)
+
+    def ut_matvec(self, x: np.ndarray) -> np.ndarray:
+        assert self.group_op is not None
+        return self.group_op.inverse(x, False)
+
+    def _weights(self, alpha: np.ndarray, vals: np.ndarray, q: float, square: bool) -> np.ndarray:
+        nz = np.flatnonzero(alpha > 1e-12)
+        if nz.size == 0 or q <= 0.0:
+            return np.zeros(self.p, dtype=np.float64)
+        if nz.size == 1:
+            j = int(nz[0])
+            u = self.u_row(j)
+            return (u * u if square else u) * (q * float(alpha[j] * vals[j]))
+        if nz.size < (self.p >> 2):
+            w = np.zeros(self.p, dtype=np.float64)
+            w[nz] = q * alpha[nz] * vals[nz]
+        else:
+            w = q * alpha * vals
+        assert self.group_op is not None
+        return self.group_op.inverse(w, square)
+
+    def ut_sparse_matvec(self, alpha: np.ndarray, vals: np.ndarray) -> np.ndarray:
+        return self._weights(alpha, vals, 1.0, False)
+
+    def u2_weighted_sum(self, alpha: np.ndarray, mu2: np.ndarray, ql: float = 1.0) -> np.ndarray:
+        return self._weights(alpha, mu2, ql, True)
+
+
+def _partition_exact_aliases(R: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Identify bit-exact signed duplicate rows and isolated unit-diagonal rows in R."""
+    p = int(R.shape[0])
+    ii = np.arange(p, dtype=np.int64)
+    diag_R = np.diag(R)
+    first = np.empty(p, dtype=np.int64)
+    solo = np.empty(p, dtype=bool)
+    tiles = max(1, int((1 << 20) / max(p * R.itemsize, 1)))
+    for a in range(0, p, tiles):
+        blk = np.abs(R[a:a + tiles])
+        first[a:a + tiles] = (blk == 1.0).argmax(axis=1)
+        row_d = np.abs(diag_R[a:a + tiles])
+        solo[a:a + tiles] = (np.abs(row_d - 1.0) <= 1e-12) & ((blk.sum(axis=1) - row_d) <= 1e-12)
+    # Only admit exact signed duplicates when every duplicate row has exact |diag| == 1 and exact row equality
+    dup = np.flatnonzero(first != ii)
+    if dup.size == 0 or not bool(np.all(np.abs(diag_R - 1.0) <= 1e-12)):
+        return ii, ii, np.ones(p, dtype=np.float64), np.ones(p, dtype=np.int64), solo
+    axis = R[ii, first]
+    if not bool(np.all(np.abs(axis[dup]) == 1.0)):
+        return ii, ii, np.ones(p, dtype=np.float64), np.ones(p, dtype=np.int64), solo
+    for a in range(0, dup.size, tiles):
+        w = dup[a:a + tiles]
+        if not np.array_equal(R[w], axis[w, None] * R[first[w]]):
+            return ii, ii, np.ones(p, dtype=np.float64), np.ones(p, dtype=np.int64), solo
+    I, g, m = np.unique(first, return_inverse=True, return_counts=True)
+    return I, g, axis, m, solo
+
+
+def _dense_eigensystem_exact_alias(
+    R: np.ndarray, device: str | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, _ExactAliasReflection | None]:
+    """Exact dense eigensystem via lossless Householder quotient on bit-exact signed duplicates."""
+    p = int(R.shape[0])
+    I, g, s, m, solo = _partition_exact_aliases(R)
+    r = int(I.size)
+    S = solo[I]
+    n = np.flatnonzero(~S)
+    J = I[n]
+    sqrt_m = np.sqrt(m.astype(np.float64))
+    if n.size > 0:
+        C = np.ascontiguousarray(R[np.ix_(J, J)] if n.size != p else R, dtype=np.float64)
+        if r < p:
+            C = C * np.outer(sqrt_m[n], sqrt_m[n])
+        if _want_cuda(device, int(n.size)):
+            _check_cuda_vram(p, int(n.size), device)
+            import torch
+            Y, Z = torch.linalg.eigh(torch.from_numpy(C).to(device="cuda", dtype=torch.float64))
+            u, Q = Y.cpu().numpy(), Z.cpu().numpy()
+        else:
+            u, Q = eigh(C, driver="evd", check_finite=False)
+    else:
+        u = np.empty(0, dtype=np.float64)
+        Q = np.empty((0, 0), dtype=np.float64)
+
+    if n.size < r:
+        B = np.eye(r, dtype=np.float64)
+        d = np.ones(r, dtype=np.float64)
+        if n.size > 0:
+            d[n] = u
+            B[np.ix_(n, n)] = Q
+    else:
+        B = Q
+        d = u
+
+    d = np.r_[d, np.zeros(p - r, dtype=np.float64)]
+    order = np.argsort(d, kind="mergesort")
+    d = d[order]
+    isolated = np.r_[S, np.zeros(p - r, dtype=bool)][order]
+    if p == r:
+        return d, _canonicalize_signs(B[:, order], inplace=True), isolated, None
+
+    non = np.flatnonzero(I[g] != np.arange(p))
+    inv = np.empty(p, dtype=np.int64)
+    inv[order] = np.arange(p, dtype=np.int64)
+    principal = inv[:r]
+    contrast = inv[r:]
+    a_loc = 1.0 / (m[g] + sqrt_m[g])
+    a_loc[I] = 1.0 / sqrt_m
+    V = _canonicalize_signs(np.ascontiguousarray(B / sqrt_m[:, None]), inplace=True)
+    hsgn = np.where(m[g[non]] == 2, -1.0, s[non])
+    alias = g[non]
+    refl = _ExactAliasReflection(principal, contrast, non, g, s, alias, hsgn, a_loc, V, V * V)
+
+    return d, None, isolated, refl
+
+
 def prepare_spectral_ld(
     R: Any,
     device: str | None = None,
@@ -2431,56 +2653,7 @@ def prepare_spectral_ld(
     if p == 1:
         spec = _single_variant_spectral_ld(R_dense=R_sym)
     else:
-        # Peel off isolated/uncorrelated variants (exact canonical basis vectors e_j, lam = 1)
-        # so eigh never mixes them into an arbitrary rotation and pooling leaves them intact.
-        off_abs = np.sum(np.abs(R_sym), axis=1) - 1.0
-        iso_mask = off_abs <= 1e-12
-        iso_idx = np.flatnonzero(iso_mask)
-        cpl_idx = np.flatnonzero(~iso_mask)
-        n_iso = int(iso_idx.size)
-        n_cpl = int(cpl_idx.size)
-        if n_iso == 0:
-            use_cuda = _want_cuda(device, n_cpl)
-            if use_cuda:
-                _check_cuda_vram(p, n_cpl, device)
-                import torch
-                tR = torch.from_numpy(R_sym).to(device="cuda", dtype=torch.float64)
-                tv, tu = torch.linalg.eigh(tR)
-                vals, vecs = tv.cpu().numpy(), tu.cpu().numpy()
-            else:
-                vals, vecs = eigh(R_sym, check_finite=False)
-            vecs = _canonicalize_signs(vecs, inplace=True)
-            is_isolated = np.zeros(p, dtype=bool)
-            if vals.size > 1 and not bool(np.all(vals[:-1] <= vals[1:])):
-                ord_e = np.argsort(vals, kind="mergesort")
-                vals = vals[ord_e]
-                vecs = vecs[:, ord_e]
-        else:
-            vals = np.empty(p, dtype=np.float64)
-            vecs = np.zeros((p, p), dtype=np.float64)
-            is_isolated = np.zeros(p, dtype=bool)
-            if n_cpl > 0:
-                R_sub = np.ascontiguousarray(R_sym[np.ix_(cpl_idx, cpl_idx)], dtype=np.float64)
-                use_cuda = _want_cuda(device, n_cpl)
-                if use_cuda:
-                    _check_cuda_vram(p, n_cpl, device)
-                    import torch
-                    tR = torch.from_numpy(R_sub).to(device="cuda", dtype=torch.float64)
-                    tv, tu = torch.linalg.eigh(tR)
-                    vs, us = tv.cpu().numpy(), tu.cpu().numpy()
-                else:
-                    vs, us = eigh(R_sub, check_finite=False)
-                us = _canonicalize_signs(us, inplace=True)
-                vals[:n_cpl] = vs
-                vecs[np.ix_(cpl_idx, np.arange(n_cpl))] = us
-            vals[n_cpl:] = 1.0
-            vecs[iso_idx, np.arange(n_cpl, p)] = 1.0
-            is_isolated[n_cpl:] = True
-            # Keep ascending eigenvalue order (stable so isolated variants keep canonical index order)
-            ord_e = np.argsort(vals, kind="mergesort")
-            vals = vals[ord_e]
-            vecs = vecs[:, ord_e]
-            is_isolated = is_isolated[ord_e]
+        vals, vecs, is_isolated, alias_op = _dense_eigensystem_exact_alias(R_sym, device=device)
         lam_min_raw = float(vals[0])
         lam = np.maximum(vals, 0.0)
         tol_pos = 1e-10 * max(1.0, float(lam[-1]))
@@ -2493,16 +2666,18 @@ def prepare_spectral_ld(
         else:
             m_eff = float(p)
         m_eff = float(np.clip(m_eff, 1.0, float(p)))
-        spec = SpectralLD(
+        spec_cls = _AliasSpectralLD if alias_op is not None else SpectralLD
+        spec = spec_cls(
             R=R_sym,
             U=vecs,
-            U2=vecs * vecs,
+            U2=(vecs * vecs if alias_op is None else None),
             lam=lam,
             is_isolated=is_isolated,
             lam_min_raw=lam_min_raw,
             m_eff=m_eff,
             rank_pos=max(1, rank_pos),
             p=p,
+            **({"group_op": alias_op} if alias_op is not None else {}),
         )
 
     _cache_put(key, spec)
@@ -2566,7 +2741,7 @@ def apply_isolated_ld_variance(
         return dv
     if spec.is_thin and z_vec is not None:
         n_cpl = max(1, int(spec.p - int(np.sum(iso_m))))
-        z_cpl = z_vec - spec.U[:, iso_m] @ uz[iso_m]
+        z_cpl = z_vec - spec.u_matvec(np.where(iso_m, uz, 0.0))
         sig_cpl = max(0.0, float(np.dot(z_cpl, z_cpl)) / float(n_cpl) - 1.0)
     else:
         sig_cpl = max(0.0, float(np.mean(uz[cpl_m] * uz[cpl_m])) - 1.0)

@@ -254,7 +254,7 @@ def _estimate_rho_overlap(
     """
     if spec.is_lanczos:
         return _estimate_rho_overlap_lanczos(z1, z2, spec, fit1, fit2)
-    U, lam = spec.U, spec.lam
+    lam = spec.lam
     if lam.size == 0:
         return 0.0
     pos = lam > 1e-6 * max(1.0, float(np.max(lam)))

@@ -1,10 +1,10 @@
 {
   "package": "apsidal",
-  "version": "0.11.0",
+  "version": "0.14.0",
   "license": "Apache-2.0",
   "generated_utc": "2026-12-20T20:38:00Z",
   "diagnostics": {
-    "version": "0.11.0",
+    "version": "0.14.0",
     "all_loci_converged": false,
     "v040_min_converged_frac_by_split": {
       "dev_odd": {
@@ -51832,9 +51832,191 @@
         }
       }
     },
-    "v011_open_kept_cliffs_count": 33
+    "v011_open_kept_cliffs_count": 33,
+    "v014_exact_alias_householder": {
+      "open_sensitive_constants_count": 33,
+      "net_new_cliff_constants": 0,
+      "new_behavioral_constants": 0,
+      "ast_literal_count": 5686,
+      "pytest_collected": 209,
+      "pytest_purepy_passed": 208,
+      "pytest_purepy_skipped": 1,
+      "sdist_regular_files": 51,
+      "open_eval_same_vm_3x_1t": {
+        "v011_runtime_median_s": 104.22,
+        "v014_runtime_median_s": 72.75,
+        "v011_runtime_runs_s": [
+          118.968,
+          104.223,
+          104.211
+        ],
+        "v014_runtime_runs_s": [
+          73.38,
+          72.716,
+          72.745
+        ],
+        "v011_runtime_sd_s": 8.52,
+        "v014_runtime_sd_s": 0.38,
+        "speedup_median": 1.433,
+        "speedup_per_pair": [
+          1.6213,
+          1.4333,
+          1.4326
+        ],
+        "v011_peak_rss_median_mib": 1090.0,
+        "v014_peak_rss_median_mib": 781.7,
+        "v011_peak_rss_runs_mib": [
+          1040.0,
+          1090.0,
+          1091.0
+        ],
+        "v014_peak_rss_runs_mib": [
+          779.6,
+          781.7,
+          782.3
+        ],
+        "v011_peak_rss_sd_mib": 29.2,
+        "v014_peak_rss_sd_mib": 1.4,
+        "peak_rss_delta_median_mib": -308.3,
+        "peak_rss_delta_pct": -28.3,
+        "primary_metrics_identical": true,
+        "coloc_highld_oos_auroc": 0.9856,
+        "true_nulls_150_fp": 0,
+        "stress4_poly_50_fp": 7,
+        "perm_max_abs_delta": 2.0272672429655358e-13
+      },
+      "speed_and_memory_paired": {
+        "cold_60_1t_v011_s": 6.147,
+        "cold_60_1t_v014_s": 4.655,
+        "cold_60_1t_speedup": 1.321,
+        "cold_60_alias_active": 48,
+        "cold_60_materialized_u": 0,
+        "cold_60_cs_diffs": 0,
+        "cold_60_max_dpip": 8.356648706353553e-13,
+        "blind_even_4t_v011_s": 60.582,
+        "blind_even_4t_v014_s": 58.435,
+        "four_split_4t_v011_s": 239.3,
+        "four_split_4t_v014_s": 229.27,
+        "four_split_4t_speedup": 1.044,
+        "sparse_50k_4t_v011_s": 11.381,
+        "sparse_50k_4t_v014_s": 11.28,
+        "sparse_50k_4t_v011_vmhwm_mib": 541.3,
+        "sparse_50k_4t_v014_vmhwm_mib": 540.3
+      },
+      "four_split_pooled_parity": {
+        "n_signal_loci": 1092,
+        "n_null_loci": 1200,
+        "all_families_identical_to_v011": true,
+        "s5_ae_fp": 0,
+        "s5_f_fp": 5,
+        "max_dpip_across_4splits": 4.716255497250188e-09,
+        "families": {
+          "S1_matched": {
+            "auprc": 0.5021,
+            "cov": 0.9781,
+            "pow": 0.7652,
+            "n_tot": 528
+          },
+          "S1b_k12": {
+            "auprc": 0.6274,
+            "cov": 0.9261,
+            "pow": 0.7653,
+            "n_tot": 720
+          },
+          "S2a_oos_split": {
+            "auprc": 0.3414,
+            "cov": 0.952,
+            "pow": 0.6194,
+            "n_tot": 360
+          },
+          "S2b_oos_fin": {
+            "auprc": 0.234,
+            "cov": 0.9484,
+            "pow": 0.4139,
+            "n_tot": 360
+          },
+          "S2c_oos_highN": {
+            "auprc": 0.4807,
+            "cov": 0.9286,
+            "pow": 0.8,
+            "n_tot": 180
+          },
+          "S3_xanc": {
+            "auprc": 0.263,
+            "cov": 0.9241,
+            "pow": 0.2761,
+            "n_tot": 268
+          },
+          "S4_corrupt": {
+            "auprc": 0.4657,
+            "cov": 0.9265,
+            "pow": 0.847,
+            "n_tot": 268
+          }
+        }
+      },
+      "coloc_unseen_480_lossless_parity": {
+        "unseen_multi_1to3_120": {
+          "v0110_auroc": 0.7961,
+          "v0140_auroc": 0.7961,
+          "v0110_auprc": 0.8467,
+          "v0140_auprc": 0.8467,
+          "max_abs_d_pph4": 1.1407541578023483e-12,
+          "n_flipped_05": 0
+        },
+        "unseen_overlap_rho05_120": {
+          "v0110_auroc": 0.9256,
+          "v0140_auroc": 0.9256,
+          "v0110_auprc": 0.9199,
+          "v0140_auprc": 0.9199,
+          "max_abs_d_pph4": 1.956657058599376e-12,
+          "n_flipped_05": 0
+        },
+        "unseen_layered_unlinked_120": {
+          "v0110_auroc": 0.6772,
+          "v0140_auroc": 0.6772,
+          "v0110_auprc": 0.7378,
+          "v0140_auprc": 0.7378,
+          "max_abs_d_pph4": 2.9293095726856677e-12,
+          "n_flipped_05": 0
+        },
+        "unseen_layered_linked_120": {
+          "v0110_auroc": 0.7942,
+          "v0140_auroc": 0.7942,
+          "v0110_auprc": 0.8267,
+          "v0140_auprc": 0.8267,
+          "max_abs_d_pph4": 1.3519407815465456e-11,
+          "n_flipped_05": 0
+        }
+      },
+      "paired_nulls": {
+        "h012_120_v011_fp": 0,
+        "h012_120_v014_fp": 0,
+        "nullov_500_v011_fp": 0,
+        "nullov_500_v014_fp": 0,
+        "spikes_200_v011_fp": 0,
+        "spikes_200_v014_fp": 0,
+        "role_swap_100_v011_fp": 0,
+        "role_swap_100_v014_fp": 0,
+        "role_swap_max_abs_delta": 2.636779683484747e-16,
+        "inflated_nullov_500_v011_fp": 3,
+        "inflated_nullov_500_v014_fp": 3,
+        "inflated_nullov_150_v011_fp": 1,
+        "inflated_nullov_150_v014_fp": 1,
+        "xanc_100_fp": 0,
+        "poly672_fp": 32,
+        "t3_match_200_fp": 29,
+        "t3_mis_200_fp": 11,
+        "finemap_shuffle_max_abs_delta": 0.0,
+        "finemap_1kg_shuffle20_max_abs_delta": 5.1514348342607263e-14,
+        "structureless_p2600_fp": 0,
+        "structureless_p10000_fp": 0,
+        "structureless_p20000_fp": 0,
+        "structureless_p50000_fp": 0
+      }
+    }
   },
-  "base_version": "0.10.0",
+  "base_version": "0.11.0",
   "blind_v3": {
     "n_cases": 1073,
     "n_loci": 48,

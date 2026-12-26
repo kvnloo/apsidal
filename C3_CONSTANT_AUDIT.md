@@ -463,3 +463,10 @@ Rows `#1`–`#24` above carry full `0.5x / 2x` perturbation sweeps; the **9** ne
 | 33 | `tr_s1 < 0.99`, `|r| >= 0.15`, `tau2 > 1e-4` | `_meta_n.py:1579,1620,1641` | OPEN (`v0.11.0`, sweep pending) | Vector-`n` Stage 1 exact-ELBO matched-LD `1 -> 2` split triggers (parity with Row `#25`) |
 
 Total open sensitive-constant groups: **33** (+ **3** declared priors).
+
+## v0.14.0 Delta Audit (v0.11.0 -> v0.14.0, exact Python AST numeric literals: 5,648 -> 5,686, +38 structural literals, 0 new behavioral constants, 0 net new sensitive cliffs)
+
+- **`src/apsidal/_spectral.py` (Implicit Lossless Exact-Alias Householder Spectral Compression):** Adds `0` new behavioral or statistical constants. The `+38` AST numeric literals are exclusively structural indexing/shape integers (`0`, `1`, `2`, `8`) and the exact floating-point signed-duplicate quotient tolerance (`1.0 - 1e-12` / `1e-12` diagonal guard).
+- **`src/apsidal/_finemap.py` (-9 net LOC) & `src/apsidal/_coloc.py` (1-line unused `U` drop):** Remove unused `spec.U`/`spec.U2` unpacks and unify `_compute_expected_spectral_energy_spec` without introducing any new constant.
+- **Lossless Parity Proof:** Across all 12 multi-suite evaluation metrics (`0` diffs), all 1,092 4-split signal loci and 1,200 null loci (`max |dPIP| <= 4.72e-9`, `0` changed credible sets), and all 480 unseen-seed colocalization pairs (`max |dPP.H4| <= 1.35e-11`, `0` call flips), `v0.14.0` matches `v0.11.0` with zero statistical change.
+- **Total open sensitive constants remaining in `v0.14.0`:** **`33`** (`0` net new cliffs vs `v0.11.0`).
