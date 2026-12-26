@@ -2521,30 +2521,66 @@ class _AliasSpectralLD(SpectralLD):
         return self._weights(alpha, mu2, ql, True)
 
 
+def _exact_alias_tol(p: int) -> float:
+    """Higham float64 inner-product rounding bound for exact duplicate LD detection, capped at 1e-12."""
+    return min(1e-12, 64.0 * float(np.finfo(np.float64).eps) * math.sqrt(max(int(p), 1)))
+
+
 def _partition_exact_aliases(R: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Identify bit-exact signed duplicate rows and isolated unit-diagonal rows in R."""
+    """Identify float64-exact signed duplicate rows and isolated unit-diagonal rows in R."""
     p = int(R.shape[0])
     ii = np.arange(p, dtype=np.int64)
+    tol = _exact_alias_tol(p)
     diag_R = np.diag(R)
-    first = np.empty(p, dtype=np.int64)
-    solo = np.empty(p, dtype=bool)
+    unit_diag = np.abs(diag_R - 1.0) <= tol
+    first = ii.copy()
+    solo = np.zeros(p, dtype=bool)
     tiles = max(1, int((1 << 20) / max(p * R.itemsize, 1)))
     for a in range(0, p, tiles):
-        blk = np.abs(R[a:a + tiles])
-        first[a:a + tiles] = (blk == 1.0).argmax(axis=1)
-        row_d = np.abs(diag_R[a:a + tiles])
-        solo[a:a + tiles] = (np.abs(row_d - 1.0) <= 1e-12) & ((blk.sum(axis=1) - row_d) <= 1e-12)
-    # Only admit exact signed duplicates when every duplicate row has exact |diag| == 1 and exact row equality
+        b = min(p, a + tiles)
+        blk = np.abs(R[a:b])
+        ud = unit_diag[a:b]
+        if np.any(ud):
+            ud_idx = np.flatnonzero(ud)
+            solo[a + ud_idx] = (blk[ud_idx].sum(axis=1) - np.abs(diag_R[a + ud_idx])) <= 1e-12
+        cand = (np.abs(blk - 1.0) <= tol) & unit_diag[None, :]
+        has_hit = ud & cand.any(axis=1)
+        if np.any(has_hit):
+            hit_rows = np.flatnonzero(has_hit)
+            first[a + hit_rows] = cand[hit_rows].argmax(axis=1)
+    # Path-compress candidate representatives so every group points to its smallest-index root
+    for _ in range(p):
+        nf = first[first]
+        if np.array_equal(nf, first):
+            break
+        first = nf
     dup = np.flatnonzero(first != ii)
-    if dup.size == 0 or not bool(np.all(np.abs(diag_R - 1.0) <= 1e-12)):
+    if dup.size == 0:
         return ii, ii, np.ones(p, dtype=np.float64), np.ones(p, dtype=np.int64), solo
-    axis = R[ii, first]
-    if not bool(np.all(np.abs(axis[dup]) == 1.0)):
-        return ii, ii, np.ones(p, dtype=np.float64), np.ones(p, dtype=np.int64), solo
+    axis = np.ones(p, dtype=np.float64)
+    # Verify per-variant row consistency against its representative; reject only inconsistent variants
+    sgn_dup = np.where(R[dup, first[dup]] < 0.0, -1.0, 1.0)
+    ok_dup = (np.abs(np.abs(R[dup, first[dup]]) - 1.0) <= tol) & unit_diag[dup] & unit_diag[first[dup]]
     for a in range(0, dup.size, tiles):
-        w = dup[a:a + tiles]
-        if not np.array_equal(R[w], axis[w, None] * R[first[w]]):
+        sl = slice(a, min(dup.size, a + tiles))
+        w = dup[sl]
+        s_w = sgn_dup[sl]
+        row_ok = np.max(np.abs(R[w] - s_w[:, None] * R[first[w]]), axis=1) <= tol
+        ok_dup[sl] &= row_ok
+    if not bool(np.all(ok_dup)):
+        bad = dup[~ok_dup]
+        first[bad] = bad
+        # Re-check roots: if a bad row had been pointed to by others, reset any stale pointers cleanly
+        for _ in range(p):
+            nf = first[first]
+            if np.array_equal(nf, first):
+                break
+            first = nf
+        dup = np.flatnonzero(first != ii)
+        if dup.size == 0:
             return ii, ii, np.ones(p, dtype=np.float64), np.ones(p, dtype=np.int64), solo
+        sgn_dup = np.where(R[dup, first[dup]] < 0.0, -1.0, 1.0)
+    axis[dup] = sgn_dup
     I, g, m = np.unique(first, return_inverse=True, return_counts=True)
     return I, g, axis, m, solo
 
@@ -2552,7 +2588,7 @@ def _partition_exact_aliases(R: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.
 def _dense_eigensystem_exact_alias(
     R: np.ndarray, device: str | None = None
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, _ExactAliasReflection | None]:
-    """Exact dense eigensystem via lossless Householder quotient on bit-exact signed duplicates."""
+    """Exact dense eigensystem via lossless Householder quotient on float64-exact signed duplicates."""
     p = int(R.shape[0])
     I, g, s, m, solo = _partition_exact_aliases(R)
     r = int(I.size)

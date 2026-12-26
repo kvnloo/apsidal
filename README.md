@@ -60,18 +60,19 @@ All numbers below are read verbatim from [benchmarks/numbers.json](benchmarks/nu
 
 Evaluation spans eight disjoint splits (8,584 cases; `blind_v4` to `blind_v7` untouched during v0.10.0 development), an open-tier suite (scored once on the final candidate), CRISPRi K562 / Fulco / Open Targets L2G, plus 45 non-CAD real GWAS loci, 4 CAD loci, and 117 null blocks. Full contracts live in [CLAIM.md](CLAIM.md).
 
-APSIDAL 0.14.0 introduces implicit lossless Householder spectral compression over exact signed-duplicate LD variants, cutting full single-thread multi-suite runtime by 30.2% (1.43x faster) and peak memory by 28.3% (-308.3 MiB) across 3x same-VM interleaved runs with zero new behavioral constants and zero changed fine-mapping or colocalization calls across all 2,292 four-split loci, 480 unseen-seed colocalization pairs, and all five null classes.
+APSIDAL 0.14.1 refines v0.14.0's implicit lossless Householder spectral compression with Higham's float64 inner-product rounding bound (`min(1e-12, 64 * eps * sqrt(p))`) and per-variant inconsistency isolation, enabling automatic activation on standard `np.corrcoef` and `X.T @ X / n` correlation matrices (2.66x faster on p = 1,400 flipped-duplicate matrices with 0.0 max PIP drift), cutting full multi-suite peak memory a further 10.8% (778.0 MiB to 694.0 MiB, 36.3% below v0.11.0), and speeding up the 2,292-locus 4-split benchmark 1.09x with 100% identical accuracy across all seven families and all five null classes.
 
-### v0.14.0 Highlights: Pure-Lossless Speedup, Peak Memory & Exact Parity (3x Same-VM Interleaved)
+### v0.14.1 Highlights: Pure-Lossless Float64 Activation, Peak-RAM Drop & Exact Parity (3x Same-VM Interleaved)
 
-| Benchmark | APSIDAL 0.11.0 | APSIDAL 0.14.0 | Delta |
+| Benchmark | APSIDAL 0.14.0 | APSIDAL 0.14.1 | Delta |
 |---|---:|---:|---:|
-| Full multi-suite runtime (1t, 3x same-VM median) | 104.22 s | 72.75 s | 1.43x faster (-30.2%) |
-| Full multi-suite peak RSS (1t, 3x same-VM median) | 1090.0 MiB | 781.7 MiB | -308.3 MiB (-28.3%) |
-| Cold 60 1000G loci runtime (1 thread) | 6.15 s | 4.66 s | 1.32x faster (0 CS diffs) |
-| Pooled 4-split total runtime (4 threads, 2,292 loci) | 239.30 s | 229.27 s | 1.04x faster (all 7 families identical) |
-| Sparse 50,000-variant runtime (4 threads) | 11.38 s | 11.28 s | -0.10 s (parity) |
-| Sparse 50,000-variant peak RSS (4 threads) | 541.3 MiB | 540.3 MiB | -1.0 MiB (parity) |
+| Float64 `np.corrcoef` p=1,400 flipped-dup runtime (1t, 3x median) | 0.423 s | 0.159 s | 2.66x faster (-62.4%, max dPIP 0.0) |
+| Float64 `np.corrcoef` p=1,400 flipped-dup peak RSS (1t, 3x median) | 235.2 MiB | 219.3 MiB | -15.9 MiB |
+| Full multi-suite runtime (1t, 3x same-VM median) | 75.72 s | 71.59 s | -4.13 s (-5.5%, 0 primary diffs) |
+| Full multi-suite peak RSS (1t, 3x same-VM median) | 778.0 MiB | 694.0 MiB | -84.0 MiB (-10.8% vs 0.14.0) |
+| Pooled 4-split total runtime (4 threads, 2,292 loci) | 244.33 s | 224.25 s | 1.09x faster (all 7 families identical) |
+| Sparse 50,000-variant runtime (4t, 3x median) | 3.298 s | 3.242 s | -0.056 s (parity) |
+| Sparse 50,000-variant peak RSS (4t, 3x median) | 699.0 MiB | 698.7 MiB | -0.3 MiB (parity) |
 | Single-signal high-LD OOS coloc (AUROC) | 0.9856 | 0.9856 | +0.0000 (0 diffs) |
 | Coloc nulls (970 pairs: 120 H0-H2, 500 NullOv, 200 Spikes, 100 sim-LD + 50 real-LD swaps) | 1 / 970 (0/100 sim, 1/50 real-LD) | 1 / 970 (0/100 sim, 1/50 real-LD) | Identical (0 extra FPs) |
 
@@ -83,7 +84,7 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 
 | Method | Matched AUPRC | Matched Cov | K=12 Recall | OOS Cov | OOS AUPRC | Cross-Anc Cov | Corrupt Cov | Null Mean FPR | Polygenic FPR |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **APSIDAL 0.14.0** | 0.474 | 0.970 | 0.806 | 0.937 | 0.346 | 1.000 | 0.983 | 0.000 | 0.000 |
+| **APSIDAL 0.14.1** | 0.474 | 0.970 | 0.806 | 0.937 | 0.346 | 1.000 | 0.983 | 0.000 | 0.000 |
 | APSIDAL 0.10.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
 | APSIDAL 0.9.0 | 0.474 | 0.970 | 0.806 | 0.930 | 0.299 | 0.889 | 0.966 | 0.000 | 0.000 |
 | APSIDAL 0.6.0 | 0.474 | 0.970 | 0.800 | 0.942 | 0.285 | 1.000 | 0.966 | 0.000 | 0.000 |

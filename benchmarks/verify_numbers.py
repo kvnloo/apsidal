@@ -27,8 +27,8 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.14.0"
-    assert data["base_version"] == "0.11.0"
+    assert data["version"] == "0.14.1"
+    assert data["base_version"] == "0.14.0"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
     for _sk in ("blind_v2", "blind_v3", "blind_v4", "blind_v5", "blind_v6", "blind_v7"):
@@ -36,7 +36,7 @@ def verify_numbers(path: Path) -> None:
     assert data["diagnostics"]["nan_count"] == 0
     assert data["diagnostics"]["inf_count"] == 0
     assert data["verification"]["v040_open_kept_cliffs_count"] == 10
-    assert data["diagnostics"]["version"] == "0.14.0"
+    assert data["diagnostics"]["version"] == "0.14.1"
     assert data["verification"]["v011_open_kept_cliffs_count"] == 33
     qs = data["verification"]["v011_quality_sprint"]
     assert qs["open_sensitive_constants_count"] == 33
@@ -88,6 +88,14 @@ def verify_numbers(path: Path) -> None:
     assert v14["paired_nulls"]["nullov_500_v014_fp"] == 0
     assert v14["paired_nulls"]["spikes_200_v014_fp"] == 0
     assert v14["paired_nulls"]["role_swap_100_v014_fp"] == 0
+    v141 = data["verification"]["v0141_float64_alias_fix"]
+    assert v141["open_sensitive_constants_count"] == 33
+    assert v141["net_new_cliff_constants"] == 0
+    assert v141["ast_literal_count"] == 5695
+    assert v141["open_eval_same_vm_3x_1t"]["primary_metrics_identical"] is True
+    assert v141["corrcoef_p1400_flip03_same_vm_3x_1t"]["v0140_alias_active"] is False
+    assert v141["corrcoef_p1400_flip03_same_vm_3x_1t"]["v0141_alias_active"] is True
+    assert v141["corrcoef_p1400_flip03_same_vm_3x_1t"]["max_dpip_vs_v0140"] == 0.0
     print(f"Verified {path} (v{data['version']}, dev_odd={data['dev_odd']['n_cases']}, blind_even={data['blind_even']['n_cases']})")
 
 

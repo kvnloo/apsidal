@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.14.1] - 2026-12-26
+
+### Fixed
+- **Float64 Rounding Tolerance & Per-Variant Isolation in `_partition_exact_aliases` (`src/apsidal/_spectral.py`):** Replaced bit-exact `|R_ij| == 1.0` / `np.array_equal` checks with Higham's float64 inner-product rounding bound `min(1e-12, 64 * eps * sqrt(p))`, strict unit-diagonal validation (`|diag(R) - 1| <= tol`), preserved `<= 1e-12` off-diagonal $\ell_1$ isolation detection restricted to finite unit-diagonal rows (zero `Inf - Inf` warnings), and per-variant inconsistency isolation so a single non-matching pair no longer aborts compression for the rest of the locus. Standard float64 LD matrices from `np.corrcoef(G.T)` and `X.T @ X / n` with exact or sign-flipped duplicate genotypes now activate lossless `_AliasSpectralLD` compression cleanly (`2.66x` faster on `p = 1,400` with 50% flipped duplicates, `max |dPIP| = 0.0`, zero materialized `U`/`U2`).
+- **Additional Peak Memory & Real-1000G Speed Gains with 100% Lossless Parity:** Across 3x same-VM interleaved full multi-suite evaluations (`1t`), median runtime improves from 75.72 s to 71.59 s (-5.5%) and median peak RSS drops a further 10.8% (778.0 MiB -> 694.0 MiB, -84.0 MiB) with 0 diffs across all 12 primary metrics. Total 4-split runtime (2,292 loci, 4t) drops from 244.33 s to 224.25 s (1.090x faster) with all 7/7 families bit-identical (`max |dPIP| <= 2.80e-09`).
+- **Regression Tests:** Added 4 tests in `tests/test_v014_exact_alias_householder.py` covering `np.corrcoef`/`X.T @ X / n` activation and dense parity (`flip = 0.0` & `0.3`), 20 random permutations + sign flips (`< 1e-11`), single-pair non-abort isolation, near-duplicate rejection (`1 - 1e-8`, `1 - 1e-10`), negative/Inf-diagonal safety, and monomorphic off-diagonal dust isolation + `32x/64x/128x` flatness (`213` collected tests; `212` passed, `1` skipped in pure-Python under `-W error`).
+
+### Verification & Constant Audit
+- Zero new behavioral constants (`5,686 -> 5,695` Python AST numeric literals; Higham tolerance `0.5x / 2.0x` sweep `HARMLESS_FLAT` with `max |dPIP| = 0.0` across 45 real 1000G loci and synthetic; `33` open sensitive constants retained).
+
 ## [0.14.0] - 2026-12-26
 
 ### Added

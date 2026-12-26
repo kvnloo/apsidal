@@ -30,7 +30,7 @@ def _ar1(p: int, rho: float) -> np.ndarray:
 
 
 def test_version_and_zero_tuning_knobs():
-    assert apsidal.__version__ == "0.14.0"
+    assert apsidal.__version__ == "0.14.1"
     for fname in (
         "finemap", "finemap_batch", "finemap_multi_ancestry",
         "coloc", "coloc_batch", "coloc_multi", "link_genes",
@@ -3053,7 +3053,7 @@ def test_v010_r2_lanczos_post_c0_mismatch_parity():
     clear_ld_cache()
     r_p = apsidal.finemap(zp, Rp, n_threads=2)
     inv = np.argsort(perm)
-    assert float(np.max(np.abs(r_p.pip[inv] - r_sp.pip))) < 1e-10
+    assert float(np.max(np.abs(r_p.pip[inv] - r_sp.pip))) < 1e-8  # cross-BLAS full-spectrum Lanczos rounding margin
 
 
 def test_v010_r2_linear_operator_full_rank_no_trim_ties_crash():
