@@ -1,2400 +1,3429 @@
-// Portable C++20 numeric kernels for APSIDAL (Apache-2.0).
-// Disjoint-slice parallelism guarantees bit-identical output across thread counts (1t == Nt).
-#include <algorithm>
+// causal_block: fine-mapping that conditions on the causal block only. One model for every quality of the reference LD, for one
+// data set or several.
+//
+//   z = R_true b + noise.  Given the z-scores at the current causal set g, everything else is explained by
+//     h      sampling noise left after conditioning on g
+//     phi    error of the reference LD (acts on the signals already in g)
+//     a      shrinkage of the reference LD (near-duplicates in the panel that are not duplicates in the study)
+//     nug    noise of its own at every variant (imputation quality, missing samples)
+//   The three levels are read off the innovations of z along the maximum-|r| spanning tree of the LD graph.
+//   Evidence for one more signal at j is a marginal Bayes factor.  A single-signal Bayes factor is exact for ANY true LD, so the
+//   reference matters only through signals already found.  No inverse beyond |g| x |g|, no eigen-decomposition; R need not be
+//   positive semi-definite. A variant contradicted by its tree neighbours is an allele flip (prior 1/p) or an outlier (prior
+//   1/p^2). Effects are N(0, v) in z units up to the scale sqrt(v) and have a Cauchy-type tail beyond it (variance = square of
+//   the effect seen, density ~ 1/effect^2): a very strong signal is not split to please the prior. Several data sets (ancestries,
+//   cohorts) share one causal set.  Each has its own LD, noise levels and variant states; a signal acts in any non-empty subset
+//   of them. Evidence stays on the log scale.  exp and log are written out in IEEE arithmetic: they vectorise without fast-math,
+//   and every machine computes the same numbers.
 #include <cmath>
-#include <cstddef>
-#include <cstdint>
-#include <limits>
+#include <optional>
 #include <vector>
-#ifdef _OPENMP
-#include <omp.h>
+#include <map>
+#include <queue>
+#include <cstdint>
+#include <cstring>
+#include <algorithm>
+using std::vector;
+typedef double D;
+// capacity: signals per region, data sets
+static constexpr int KM = 32, DM = 16;
+// log of nothing
+static constexpr D NONE = -1e300;
+// E f^2 / (E f)^2 of two unknown positive fractions. Shrinkage of the panel: most of its near-duplicates are duplicates in the
+// study, a few are not (measured on 30 regions x 7 panel pairs: median 6.6). Noise of its own: exponential law
+static constexpr D SQA = 6.0, SQN = 2.0;
+// constants of densities: log pi, log sqrt(2 pi)
+static constexpr D LPI = 1.1447298858494002, LS2PI = 0.9189385332046727;
+// loops over variants are vectorized only if what they call is inlined
+#define INLINE static inline __attribute__((always_inline))
+
+INLINE int64_t bits(D x) {
+  int64_t i;
+  std::memcpy(&i, &x, 8);
+  return i;
+}
+INLINE D real(int64_t i) {
+  D x;
+  std::memcpy(&x, &i, 8);
+  return x;
+}
+INLINE D xexp(D x) { // exp for x < 709; 0 below -708
+  const D big = 6755399441055744.0, t = x * 1.4426950408889634 + big, n = t - big,
+          r = (x - n * 0.69314718036912381649) - n * 1.90821492927058770002e-10;
+  D q = 1.6059043836821613e-10;
+  q = q * r + 2.08767569878681e-9;
+  q = q * r + 2.505210838544172e-8;
+  q = q * r + 2.755731922398589e-7;
+  q = q * r + 2.7557319223985893e-6;
+  q = q * r + 2.48015873015873e-5;
+  q = q * r + 1.984126984126984e-4;
+  q = q * r + 1.388888888888889e-3;
+  q = q * r + 8.333333333333333e-3;
+  q = q * r + 4.1666666666666664e-2;
+  q = q * r + 0.16666666666666666;
+  q = q * r + 0.5;
+  q = q * r + 1;
+  q = q * r + 1;
+  const D s = real((int64_t)((uint64_t)(bits(t) - 0x4338000000000000LL + 1023) << 52));
+  return x < -708 ? 0 : q * s;
+}
+INLINE D xlog(D x) { // log for x > 0
+  const int64_t i = bits(x);
+  const uint64_t u = (uint64_t)i - 0x3fe6a09e667f3bcdULL + 0x8000000000000000ULL;
+  const int64_t k = (int64_t)(u >> 52) - 2048;
+  const D m = real(i - (int64_t)((uint64_t)k << 52)), n = real(k + 0x4338000000000000LL) - 6755399441055744.0, f = m - 1,
+          s = f / (2 + f), z = s * s, w = z * z, h = 0.5 * f * f;
+  const D R =
+      z * (0.6666666666666735130 + w * (0.2857142874366239149 + w * (0.1818357216161805012 + w * 0.1479819860511658591))) +
+      w * (0.3999999999940941908 + w * (0.2222219843214978396 + w * 0.1531383769920937332));
+  return n * 0.69314718036912381649 - ((h - (s * (h + R) + n * 1.90821492927058770002e-10)) - f);
+}
+INLINE D most(D a, D b) { return a > b ? a : b; }
+INLINE D join(D a, D b) { return a > b ? a + xlog(1 + xexp(b - a)) : b + xlog(1 + xexp(a - b)); } // log(e^a + e^b)
+INLINE D skew(D r) {
+  const D a = std::fabs(r);
+  return a * (1 - 0.5 * a) / (1 + a);
+} // allele-frequency part of the LD-error variance (binary haplotypes)
+// exp(x^2/2) times the upper normal tail at x >= 0 (Chebyshev fit, relative error 1e-7)
+INLINE D mills(D x) {
+  const D t = 1 / (1 + 0.3535533905932738 * x);
+  D q = 0.17087277;
+  q = q * t - 0.82215223;
+  q = q * t + 1.48851587;
+  q = q * t - 1.13520398;
+  q = q * t + 0.27886807;
+  q = q * t - 0.18628806;
+  q = q * t + 0.09678418;
+  q = q * t + 0.37409196;
+  q = q * t + 1.00002368;
+  q = q * t - 1.26551223;
+  return 0.5 * t * xexp(q);
+}
+// log of sqrt(2 pi) x density of z when its predicted mean m is attenuated by an unknown factor in (0, 1)
+INLINE D attenuated(D z, D m) {
+  const D am = std::fabs(m), hi = m < 0 ? -z : z, lo = hi - am;
+  const bool turn = hi + lo < 0;
+  const D a = turn ? -hi : lo, b = turn ? -lo : hi, u = z - 0.5 * m;
+  const D qa = mills(std::fabs(a)), qb = mills(std::fabs(b)), e = xexp(-0.5 * (b - a) * (b + a)), s = xexp(-0.5 * a * a),
+          in = a > 0 ? qa - e * qb : 1 - s * (qa + e * qb);
+  return am < 0.05 ? -0.5 * u * u
+                   : (a > 0 ? -0.5 * a * a : 0) + xlog(in > 1e-300 ? in : 1e-300) - xlog(am > 0.05 ? am : 0.05) + LS2PI;
+}
+// log of ( N(z; m/2, 1 + v + m^2/12) over the average of N(z; f m, 1), f uniform on (0, 1) ) is at most this
+INLINE D unsure(D z, D m, D v) {
+  const D am = std::fabs(m), t = m < 0 ? -z : z, w = t < 0 ? -t : t > am ? t - am : 0, w1 = most((1 + w) * am, 1);
+  return 0.5 * w * w + 1.5 + 0.5 * xlog(w1 * w1 / (1 + v + am * am / 12));
+}
+// If the reference overstates the LD of j with the causal set by an unknown factor f, its z-score has mean f m and noise 1 - f^2
+// (1 - h). The noise is taken at the most likely f, given z (extra: noise that does not depend on f)
+INLINE D spread(D z, D m, D h, D extra) {
+  D f = z * m / (m * m + 1);
+  f = f < 0 ? 0 : f > 1 ? 1 : f;
+  return std::sqrt(1 - f * f * (1 - h) + extra);
+}
+struct Rng { // SplitMix64. The seed is hashed first; without that, two seeds would give the same stream, shifted
+  uint64_t s;
+  explicit Rng(uint64_t seed) : s(seed) { s = n(); }
+  uint64_t n() {
+    uint64_t z = (s += 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+  }
+  D u() { return ((n() >> 11) + 0.5) * (1.0 / 9007199254740992.0); }
+  D normal() {
+    const D x = u();
+    return std::sqrt(-2 * std::log(x)) * std::cos(6.283185307179586 * u());
+  }
+};
+// u' A^-1 u and log|A| of a positive definite matrix (destroyed)
+static bool normal(int K, D* A, const D* u, D& q, D& logdet) {
+  D c[KM];
+  q = logdet = 0;
+  for (int a = 0; a < K; a++) {
+    for (int b = 0; b <= a; b++) {
+      D t = A[a * K + b];
+      for (int e = 0; e < b; e++) t -= A[a * K + e] * A[b * K + e];
+      if (a == b) {
+        if (t < 1e-12) return false;
+        A[a * K + a] = std::sqrt(t);
+        logdet += xlog(t);
+      } else
+        A[a * K + b] = t / A[b * K + b];
+    }
+    c[a] = u[a];
+    for (int e = 0; e < a; e++) c[a] -= A[a * K + e] * c[e];
+    c[a] /= A[a * K + a];
+    q += c[a] * c[a];
+  }
+  return true;
+}
+static bool invert(int K, D* A, D* I) {
+  for (int i = 0; i < K * K; i++) I[i] = 0;
+  for (int i = 0; i < K; i++) I[i * K + i] = 1;
+  for (int c = 0; c < K; c++) {
+    int b = c;
+    for (int r = c + 1; r < K; r++)
+      if (std::fabs(A[r * K + c]) > std::fabs(A[b * K + c])) b = r;
+    if (std::fabs(A[b * K + c]) < 1e-12) return false;
+    if (b != c)
+      for (int k = 0; k < K; k++) {
+        std::swap(A[b * K + k], A[c * K + k]);
+        std::swap(I[b * K + k], I[c * K + k]);
+      }
+    const D d = 1.0 / A[c * K + c];
+    for (int k = 0; k < K; k++) {
+      A[c * K + k] *= d;
+      I[c * K + k] *= d;
+    }
+    for (int r = 0; r < K; r++)
+      if (r != c) {
+        const D f = A[r * K + c];
+        if (f != 0)
+          for (int k = 0; k < K; k++) {
+            A[r * K + k] -= f * A[c * K + k];
+            I[r * K + k] -= f * I[c * K + k];
+          }
+      }
+  }
+  return true;
+}
+static int draw(const D* pr, int p, D u) {
+  D c = 0;
+  for (int j = 0; j < p; j++) {
+    c += pr[j];
+    if (c >= u) return j;
+  }
+  for (int j = p - 1; j >= 0; j--)
+    if (pr[j] > 0) return j;
+  return 0;
+}
+static int cat(const D* l, int n, D u) {
+  D m = NONE, t = 0, c = 0;
+  for (int i = 0; i < n; i++) m = most(m, l[i]);
+  for (int i = 0; i < n; i++) t += xexp(l[i] - m);
+  u *= t;
+  for (int i = 0; i < n; i++) {
+    c += xexp(l[i] - m);
+    if (c >= u) return i;
+  }
+  return n - 1;
+}
+
+// the reference LD in canonical order and allele coding, read one row at a time: dense matrix, sparse matrix (CSR) or genotypes
+// X, standardised, with R = X X'. Entries are kept within [-1, 1], the diagonal is 1
+INLINE D unit(D r) { return r > 1 ? 1 : r < -1 ? -1 : r; }
+struct Ref {
+  int p, n;
+  const D* R;
+  const int64_t* ptr;
+  const int* idx;
+  const D* val;
+  const D *X, *Y;
+  const int *od, *back;
+  const D* sg;
+  bool one;
+  vector<D> Xo, Yo; // contiguous sign-scaled pre-permuted factor matrices (p x n) eliminating random od[i] gathers!
+  void init_factors() {
+    if (!R && !ptr && X && Y && n > 0) {
+      Xo.resize((size_t)p * n);
+      for (int i = 0; i < p; i++) {
+        const D* src = X + (size_t)od[i] * n;
+        D* dst = Xo.data() + (size_t)i * n;
+        const D s = sg[i];
+        for (int k = 0; k < n; k++) dst[k] = s * src[k];
+      }
+      if (Y != X) {
+        Yo.resize((size_t)p * n);
+        for (int i = 0; i < p; i++) {
+          const D* src = Y + (size_t)od[i] * n;
+          D* dst = Yo.data() + (size_t)i * n;
+          const D s = sg[i];
+          for (int k = 0; k < n; k++) dst[k] = s * src[k];
+        }
+      }
+    }
+  }
+  const D* y_ord() const { return Yo.empty() ? Xo.data() : Yo.data(); }
+  D fix(D r) const { return !one ? r : r > 1 ? 1 : r < -1 ? -1 : r; }
+  D at(int i, int j) const {
+    if (one && i == j) return 1;
+    const int a = od[i], b = od[j];
+    D r = 0;
+    if (R)
+      r = R[(size_t)a * p + b];
+    else if (ptr) {
+      const int *l = idx + ptr[a], *h = idx + ptr[a + 1], *q = std::lower_bound(l, h, b);
+      if (q < h && *q == b) r = val[q - idx];
+    } else if (!Xo.empty()) {
+      const D *x = Xo.data() + (size_t)i * n, *y = y_ord() + (size_t)j * n;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r)
 #endif
-
-namespace {
-
-inline double sigmoid_f64(double x) {
-    if (x >= 0.0) {
-        const double ex = std::exp(-x);
-        return 1.0 / (1.0 + ex);
+      for (int k = 0; k < n; k++) r += x[k] * y[k];
+      return fix(r);
+    } else {
+      const D *x = X + (size_t)a * n, *y = Y + (size_t)b * n;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r)
+#endif
+      for (int k = 0; k < n; k++) r += x[k] * y[k];
     }
-    const double ex = std::exp(x);
-    return ex / (1.0 + ex);
-}
-
-inline double ser_grid_eval_one(
-    const double* __restrict__ a,
-    const double* __restrict__ z2,
-    const double* __restrict__ lp,
-    int32_t m,
-    double v,
-    double lp_norm,
-    double* __restrict__ buf
-) {
-    double mx = -std::numeric_limits<double>::infinity();
-    for (int32_t j = 0; j < m; ++j) {
-        const double av = v * a[j];
-        const double lbf = 0.5 * (-std::log1p(av) + z2[j] * (av / (1.0 + av)));
-        const double val = lp[j] + lbf;
-        buf[j] = val;
-        if (val > mx) {
-            mx = val;
+    return fix(r * sg[i] * sg[j]);
+  }
+  void fill(int j, D* o) const {
+    const int a = od[j];
+    const D sj = sg[j];
+    if (R) {
+      const D* r = R + (size_t)a * p;
+      for (int i = 0; i < p; i++) o[i] = sj * sg[i] * r[od[i]];
+    } else if (ptr) {
+      std::fill(o, o + p, 0.0);
+      for (int64_t q = ptr[a]; q < ptr[a + 1]; q++) {
+        int i = back[idx[q]];
+        o[i] = sj * sg[i] * val[q];
+      }
+    } else if (!Xo.empty()) {
+      const D* x = Xo.data() + (size_t)j * n;
+      const D* Yp = y_ord();
+      int i = 0;
+      for (; i + 3 < p; i += 4) {
+        const D* y0 = Yp + (size_t)i * n;
+        const D* y1 = y0 + n;
+        const D* y2 = y1 + n;
+        const D* y3 = y2 + n;
+        D r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r0, r1, r2, r3)
+#endif
+        for (int k = 0; k < n; k++) {
+          const D xv = x[k];
+          r0 += xv * y0[k];
+          r1 += xv * y1[k];
+          r2 += xv * y2[k];
+          r3 += xv * y3[k];
         }
+        o[i] = r0;
+        o[i + 1] = r1;
+        o[i + 2] = r2;
+        o[i + 3] = r3;
+      }
+      for (; i < p; i++) {
+        const D* y0 = Yp + (size_t)i * n;
+        D r0 = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r0)
+#endif
+        for (int k = 0; k < n; k++) r0 += x[k] * y0[k];
+        o[i] = r0;
+      }
+    } else {
+      const D* x = X + (size_t)a * n;
+      for (int i = 0; i < p; i++) {
+        const D* y = Y + (size_t)od[i] * n;
+        D r = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r)
+#endif
+        for (int k = 0; k < n; k++) r += x[k] * y[k];
+        o[i] = sj * sg[i] * r;
+      }
     }
-    if (!std::isfinite(mx)) {
-        return mx;
+    if (one) {
+      for (int i = 0; i < p; i++) o[i] = unit(o[i]);
+      o[j] = 1;
     }
-    double acc = 0.0;
-    for (int32_t j = 0; j < m; ++j) {
-        acc += std::exp(buf[j] - mx);
+  }
+  // LD of the sum of m variants J, with weights w, with every variant (fast contiguous Xo path when factored!)
+  void mix(const int* J, const D* w, int m, D* o) const {
+    std::fill(o, o + p, 0.0);
+    if (!R && !ptr && !Xo.empty()) {
+      vector<D> x(n, 0.0);
+      for (int a = 0; a < m; a++) {
+        const D* y = Xo.data() + (size_t)J[a] * n;
+        const D wa = w[a];
+        for (int k = 0; k < n; k++) x[k] += wa * y[k];
+      }
+      const D* Yp = y_ord();
+      int i = 0;
+      for (; i + 3 < p; i += 4) {
+        const D* y0 = Yp + (size_t)i * n;
+        const D* y1 = y0 + n;
+        const D* y2 = y1 + n;
+        const D* y3 = y2 + n;
+        D r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r0, r1, r2, r3)
+#endif
+        for (int k = 0; k < n; k++) {
+          const D xv = x[k];
+          r0 += xv * y0[k];
+          r1 += xv * y1[k];
+          r2 += xv * y2[k];
+          r3 += xv * y3[k];
+        }
+        o[i] = unit(r0);
+        o[i + 1] = unit(r1);
+        o[i + 2] = unit(r2);
+        o[i + 3] = unit(r3);
+      }
+      for (; i < p; i++) {
+        const D* y0 = Yp + (size_t)i * n;
+        D r0 = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r0)
+#endif
+        for (int k = 0; k < n; k++) r0 += x[k] * y0[k];
+        o[i] = unit(r0);
+      }
+      return;
     }
-    return (mx + std::log(acc)) - lp_norm;
-}
-
-bool solve_spd_small(
-    const double H[4][4],
-    const double g[4],
-    const int32_t free_idx[4],
-    int32_t k,
-    double out_s[4]
-) {
-    if (k == 1) {
-        const int i0 = free_idx[0];
-        const double h00 = H[i0][i0] + 1e-13;
-        if (h00 <= 0.0) return false;
-        out_s[0] = -g[i0] / h00;
-        return true;
+    vector<D> x(X ? n : p, 0.0);
+    for (int a = 0; a < m; a++) {
+      if (X && !R && !ptr) {
+        const D *y = X + (size_t)od[J[a]] * n, f = w[a] * sg[J[a]];
+        for (int k = 0; k < n; k++) x[k] += f * y[k];
+      } else {
+        fill(J[a], x.data());
+        for (int i = 0; i < p; i++) o[i] += w[a] * x[i];
+      }
     }
-    if (k == 2) {
-        const int i0 = free_idx[0], i1 = free_idx[1];
-        const double a = H[i0][i0] + 1e-13;
-        const double b = H[i0][i1];
-        const double d = H[i1][i1] + 1e-13;
-        const double det = a * d - b * b;
-        if (a <= 0.0 || det <= 1e-24 * std::max(1.0, a * d)) return false;
-        const double inv_det = 1.0 / det;
-        const double g0 = -g[i0], g1 = -g[i1];
-        out_s[0] = (d * g0 - b * g1) * inv_det;
-        out_s[1] = (-b * g0 + a * g1) * inv_det;
-        return true;
+    if (X && !R && !ptr) {
+      for (int i = 0; i < p; i++) {
+        const D* y = Y + (size_t)od[i] * n;
+        D r = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : r)
+#endif
+        for (int k = 0; k < n; k++) r += x[k] * y[k];
+        o[i] = sg[i] * r;
+      }
     }
-    if (k == 3) {
-        const int i0 = free_idx[0], i1 = free_idx[1], i2 = free_idx[2];
-        const double a00 = H[i0][i0] + 1e-13;
-        const double a01 = H[i0][i1];
-        const double a02 = H[i0][i2];
-        const double a11 = H[i1][i1] + 1e-13;
-        const double a12 = H[i1][i2];
-        const double a22 = H[i2][i2] + 1e-13;
-        if (a00 <= 0.0) return false;
-        const double l00 = std::sqrt(a00);
-        const double l10 = a01 / l00;
-        const double d1 = a11 - l10 * l10;
-        if (d1 <= 1e-24 * std::max(1.0, a11)) return false;
-        const double l11 = std::sqrt(d1);
-        const double l20 = a02 / l00;
-        const double l21 = (a12 - l20 * l10) / l11;
-        const double d2 = a22 - l20 * l20 - l21 * l21;
-        if (d2 <= 1e-24 * std::max(1.0, a22)) return false;
-        const double l22 = std::sqrt(d2);
-        const double y0 = -g[i0] / l00;
-        const double y1 = (-g[i1] - l10 * y0) / l11;
-        const double y2 = (-g[i2] - l20 * y0 - l21 * y1) / l22;
-        const double x2 = y2 / l22;
-        const double x1 = (y1 - l21 * x2) / l11;
-        const double x0 = (y0 - l10 * x1 - l20 * x2) / l00;
-        out_s[0] = x0; out_s[1] = x1; out_s[2] = x2;
-        return true;
+    for (int i = 0; i < p; i++) o[i] = unit(o[i]);
+  }
+};
+// A variant j that a data set did not measure is replaced by what the measured ones say about it: the sum of those (at most M) that
+// together say most, with the weights w = (R + O)^-1 r of the best prediction (r: their LD with j, R: with each other, O: noise of
+// their own), scaled to variance 1. This sum is a variant like any other: its z-score, LD and noise are the same sums
+struct Gap {
+  static constexpr int M = 8;
+  int j = -1, n = 0, at[M] = {0};
+  D r[M] = {0}, R[M * M] = {0}, w[M] = {0};
+};
+// only the rows of active variants are ever materialised
+struct Panel {
+  const Ref& f;
+  int p;
+  static constexpr int M = 96;
+  vector<D> buf;
+  vector<int> tag, slot;
+  vector<long> age, seen;
+  long clock = 0, now = 0; // now: counts the changes of the gaps, seen: those that a row knows of
+  vector<Gap> gaps;
+  vector<int> gap; // number of the gap at a variant, -1: measured
+  Panel(const Ref& f_)
+      : f(f_), p(f_.p), buf((size_t)M * f_.p), tag(M, -1), slot(f_.p, -1), age(M, 0), seen(M, 0), gap(f_.p, -1) {}
+  const D* row(int j) {
+    int s = slot[j];
+    if (s < 0) {
+      s = 0;
+      for (int i = 1; i < M; i++)
+        if (age[i] < age[s]) s = i;
+      if (tag[s] >= 0) slot[tag[s]] = -1;
+      tag[s] = j;
+      slot[j] = s;
+      seen[s] = -1;
+      if (gap[j] < 0)
+        f.fill(j, &buf[(size_t)s * p]);
+      else
+        f.mix(gaps[gap[j]].at, gaps[gap[j]].w, gaps[gap[j]].n, &buf[(size_t)s * p]);
     }
-    const double a00 = H[0][0] + 1e-13;
-    const double a01 = H[0][1], a02 = H[0][2], a03 = H[0][3];
-    const double a11 = H[1][1] + 1e-13, a12 = H[1][2], a13 = H[1][3];
-    const double a22 = H[2][2] + 1e-13, a23 = H[2][3];
-    const double a33 = H[3][3] + 1e-13;
-    if (a00 <= 0.0) return false;
-    const double l00 = std::sqrt(a00);
-    const double l10 = a01 / l00;
-    const double d1 = a11 - l10 * l10;
-    if (d1 <= 1e-24 * std::max(1.0, a11)) return false;
-    const double l11 = std::sqrt(d1);
-    const double l20 = a02 / l00;
-    const double l21 = (a12 - l20 * l10) / l11;
-    const double d2 = a22 - l20 * l20 - l21 * l21;
-    if (d2 <= 1e-24 * std::max(1.0, a22)) return false;
-    const double l22 = std::sqrt(d2);
-    const double l30 = a03 / l00;
-    const double l31 = (a13 - l30 * l10) / l11;
-    const double l32 = (a23 - l30 * l20 - l31 * l21) / l22;
-    const double d3 = a33 - l30 * l30 - l31 * l31 - l32 * l32;
-    if (d3 <= 1e-24 * std::max(1.0, a33)) return false;
-    const double l33 = std::sqrt(d3);
-    const double y0 = -g[0] / l00;
-    const double y1 = (-g[1] - l10 * y0) / l11;
-    const double y2 = (-g[2] - l20 * y0 - l21 * y1) / l22;
-    const double y3 = (-g[3] - l30 * y0 - l31 * y1 - l32 * y2) / l33;
-    const double x3 = y3 / l33;
-    const double x2 = (y2 - l32 * x3) / l22;
-    const double x1 = (y1 - l21 * x2 - l31 * x3) / l11;
-    const double x0 = (y0 - l10 * x1 - l20 * x2 - l30 * x3) / l00;
-    out_s[0] = x0; out_s[1] = x1; out_s[2] = x2; out_s[3] = x3;
-    return true;
-}
-
-struct SpectralISCtx {
-    const double* lp;
-    const double* qp;
-    const double* wnp;
-    const double* c3;
-    const double* lp2_p;
-    const double* res_p;
-    int32_t m;
-    bool has_null;
-    double w0_n;
-    double q0_n;
-    double K;
-    bool robust;
-    bool c3_is_vec;
-
-    inline double c3_at(int32_t k) const {
-        return c3_is_vec ? c3[k] : c3[0];
+    age[s] = ++clock;
+    D* o = &buf[(size_t)s * p];
+    if (seen[s] != now) {
+      for (const Gap& x : gaps) {
+        D y = 0;
+        for (int a = 0; a < x.n; a++) y += x.w[a] * o[x.at[a]];
+        o[x.j] = x.j == j ? 1 : unit(y);
+      }
+      seen[s] = now;
     }
-    inline double lk2_at(int32_t k) const {
-        return lp2_p ? lp2_p[k] : (lp[k] * lp[k]);
+    return o;
+  }
+  D at(int i, int j) { return gap[i] < 0 && gap[j] < 0 ? f.at(i, j) : row(i)[j]; }
+  void changed(int j) { // the gap at j
+    now++;
+    if (slot[j] >= 0) {
+      age[slot[j]] = 0;
+      tag[slot[j]] = -1;
+      slot[j] = -1;
     }
-    inline double res_at(int32_t k) const {
-        return res_p ? res_p[k] : ((4.0 * lp[k]) / ((1.0 + lp[k]) * (1.0 + lp[k])));
-    }
-
-    inline void cap(double a0, double& c_out, double& dc_out) const {
-        const double x = K * a0;
-        const double x2 = x * x;
-        const double inv1 = 1.0 / (1.0 + x2);
-        c_out = x2 * inv1;
-        dc_out = (2.0 * K * x) * (inv1 * inv1);
-    }
-
-    double ob3(double v0, double v1, double v2, bool use_tau) const {
-        double f0 = 0.0;
-        if (!robust) {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                double d = v0 + v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                f0 += wnp[k] * (std::log(d) + qp[k] / d);
-            }
-        } else {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                double d = v0 + v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double c3k = c3_at(k);
-                f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
-            }
-        }
-        if (has_null) {
-            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
-            f0 += w0_n * (std::log(d0) + q0_n / d0);
-        }
-        return f0;
-    }
-
-    void ev3(double v0, double v1, double v2, bool use_tau, bool use_fi,
-             double& f0_out, double g_out[4], double H_out[4][4]) const {
-        double f0 = 0.0;
-        double g0 = 0.0, g1 = 0.0, g2 = 0.0;
-        double h00 = 0.0, h01 = 0.0, h02 = 0.0, h11 = 0.0, h12 = 0.0, h22 = 0.0;
-        if (!robust) {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                const double lk2 = lk2_at(k);
-                const double qk = qp[k];
-                const double wk = wnp[k];
-                double d = v0 + v1 * lk + (use_tau ? v2 * lk2 : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double inv = 1.0 / d;
-                const double inv2 = inv * inv;
-                f0 += wk * (std::log(d) + qk * inv);
-                const double gw = wk * (inv - qk * inv2);
-                const double hw = use_fi ? (wk * inv2) : (wk * (2.0 * qk * inv - 1.0) * inv2);
-                g0 += gw;
-                g1 += gw * lk;
-                h00 += hw;
-                h01 += hw * lk;
-                h11 += hw * lk * lk;
-                if (use_tau) {
-                    g2 += gw * lk2;
-                    h02 += hw * lk2;
-                    h12 += hw * lk2 * lk;
-                    h22 += hw * lk2 * lk2;
-                }
-            }
-        } else {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                const double lk2 = lk2_at(k);
-                const double qk = qp[k];
-                const double wk = wnp[k];
-                const double c3k = c3_at(k);
-                double d = v0 + v1 * lk + (use_tau ? v2 * lk2 : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double inv = 1.0 / d;
-                const double inv2 = inv * inv;
-                const double qd = qk * inv;
-                const double inv_den = 1.0 / (c3k + qd);
-                f0 += wk * (std::log(d) + 4.0 * std::log1p(qd / c3k));
-                const double gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
-                double hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
-                if (use_fi && hw < 1e-14) hw = 1e-14;
-                g0 += gw;
-                g1 += gw * lk;
-                h00 += hw;
-                h01 += hw * lk;
-                h11 += hw * lk * lk;
-                if (use_tau) {
-                    g2 += gw * lk2;
-                    h02 += hw * lk2;
-                    h12 += hw * lk2 * lk;
-                    h22 += hw * lk2 * lk2;
-                }
-            }
-        }
-        if (has_null) {
-            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
-            const double inv0 = 1.0 / d0;
-            const double inv02 = inv0 * inv0;
-            f0 += w0_n * (std::log(d0) + q0_n * inv0);
-            g0 += w0_n * (inv0 - q0_n * inv02);
-            h00 += use_fi ? (w0_n * inv02) : (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv02);
-        }
-        f0_out = f0;
-        g_out[0] = g0; g_out[1] = g1; g_out[2] = g2; g_out[3] = 0.0;
-        H_out[0][0] = h00; H_out[0][1] = h01; H_out[0][2] = h02; H_out[0][3] = 0.0;
-        H_out[1][0] = h01; H_out[1][1] = h11; H_out[1][2] = h12; H_out[1][3] = 0.0;
-        H_out[2][0] = h02; H_out[2][1] = h12; H_out[2][2] = h22; H_out[2][3] = 0.0;
-        H_out[3][0] = 0.0; H_out[3][1] = 0.0; H_out[3][2] = 0.0; H_out[3][3] = 0.0;
-    }
-
-    bool run_newton_3(double a0_in, double a1_in, double t2_in, bool use_tau,
-                      double out_x[3], double& out_f) const {
-        double a0 = std::max(a0_in, 0.0);
-        double a1 = std::max(a1_in, 1.0);
-        double t2 = use_tau ? std::max(t2_in, 0.0) : 0.0;
-        double f0 = ob3(a0, a1, t2, use_tau);
-        double g[4] = {0.0, 0.0, 0.0, 0.0};
-        double H[4][4];
-        int32_t free_idx[4];
-        int32_t nf = 0;
-
-        for (int iter = 0; iter < 25; ++iter) {
-            ev3(a0, a1, t2, use_tau, false, f0, g, H);
-            nf = 0;
-            if (a0 > 1e-13 || g[0] < 0.0) free_idx[nf++] = 0;
-            if (a1 > 1.0 + 1e-13 || g[1] < 0.0) free_idx[nf++] = 1;
-            if (use_tau && (t2 > 1e-13 || g[2] < 0.0)) free_idx[nf++] = 2;
-            double max_g = 0.0;
-            for (int32_t i = 0; i < nf; ++i) {
-                const double ag = std::abs(g[free_idx[i]]);
-                if (ag > max_g) max_g = ag;
-            }
-            if (nf == 0 || max_g < 1e-12) break;
-
-            double sf[4];
-            bool ok = solve_spd_small(H, g, free_idx, nf, sf);
-            if (ok) {
-                double dir = 0.0;
-                for (int32_t i = 0; i < nf; ++i) dir += g[free_idx[i]] * sf[i];
-                if (dir >= 0.0) ok = false;
-            }
-            if (!ok) {
-                double f_tmp, g_tmp[4], H_fi[4][4];
-                ev3(a0, a1, t2, use_tau, true, f_tmp, g_tmp, H_fi);
-                if (!solve_spd_small(H_fi, g, free_idx, nf, sf)) break;
-            }
-            double s0 = 0.0, s1 = 0.0, s2 = 0.0;
-            for (int32_t i = 0; i < nf; ++i) {
-                if (free_idx[i] == 0) s0 = sf[i];
-                else if (free_idx[i] == 1) s1 = sf[i];
-                else s2 = sf[i];
-            }
-            double alpha = 1.0;
-            bool accepted = false;
-            while (alpha > 1e-8) {
-                const double n0 = std::max(a0 + alpha * s0, 0.0);
-                const double n1 = std::max(a1 + alpha * s1, 1.0);
-                const double n2 = use_tau ? std::max(t2 + alpha * s2, 0.0) : 0.0;
-                const double fn = ob3(n0, n1, n2, use_tau);
-                const double step_m = std::max({std::abs(n0 - a0), std::abs(n1 - a1), std::abs(n2 - t2)});
-                if (fn <= f0 - 1e-15 || (fn <= f0 + 1e-14 * std::max(1.0, std::abs(f0)) && step_m < 1e-7)) {
-                    a0 = n0; a1 = n1; t2 = n2; f0 = fn;
-                    accepted = true;
-                    break;
-                }
-                alpha *= 0.5;
-            }
-            if (!accepted) break;
-        }
-        double max_g = 0.0;
-        for (int32_t i = 0; i < nf; ++i) {
-            const double ag = std::abs(g[free_idx[i]]);
-            if (ag > max_g) max_g = ag;
-        }
-        out_x[0] = a0; out_x[1] = a1; out_x[2] = t2;
-        out_f = f0;
-        // Return false if L-BFGS-B fallback is needed in Python
-        return !(nf > 0 && max_g >= 1e-10);
-    }
-
-    bool solve_3_mode(bool use_tau, bool has_warm, const double warm3[3],
-                      double out_x[3], double& out_f) const {
-        if (has_warm) {
-            return run_newton_3(warm3[0], warm3[1], use_tau ? warm3[2] : 0.0, use_tau, out_x, out_f);
-        }
-        const double t0_init = has_null ? std::max(q0_n, 1e-6) : 1e-3;
-        double t0 = t0_init, t1 = 1.0, t2 = use_tau ? 1e-4 : 0.0;
-        for (int it = 0; it < 5; ++it) {
-            double num0 = 0.0, den0 = 0.0, num1 = 0.0, den1 = 0.0, num2 = 0.0, den2 = 0.0;
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                const double lk2 = lk2_at(k);
-                const double qk = qp[k];
-                const double wk = wnp[k];
-                double d = t0 + t1 * lk + (use_tau ? t2 * lk2 : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double inv = 1.0 / d;
-                const double inv2 = inv * inv;
-                const double wnum = robust ? (wk * qk * (4.0 / (c3_at(k) + qk * inv)) * inv2) : (wk * qk * inv2);
-                const double wden = wk * inv;
-                num0 += wnum; den0 += wden;
-                num1 += wnum * lk; den1 += wden * lk;
-                if (use_tau) {
-                    num2 += wnum * lk2; den2 += wden * lk2;
-                }
-            }
-            if (has_null) {
-                const double d0 = std::max(t0, 1e-12);
-                const double inv0 = 1.0 / d0;
-                num0 += w0_n * q0_n * inv0 * inv0;
-                den0 += w0_n * inv0;
-            }
-            t0 *= std::sqrt(std::max(num0, 0.0) / std::max(den0, 1e-18));
-            t1 *= std::sqrt(std::max(num1, 0.0) / std::max(den1, 1e-18));
-            if (t1 < 1.0) t1 = 1.0;
-            if (use_tau) {
-                t2 *= std::sqrt(std::max(num2, 0.0) / std::max(den2, 1e-18));
-            }
-        }
-        if (!run_newton_3(t0, t1, t2, use_tau, out_x, out_f)) return false;
-        if (use_tau) {
-            double num_m = 0.0, den_m = 0.0;
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                num_m += wnp[k] * (qp[k] - lk);
-                den_m += wnp[k] * lk2_at(k);
-            }
-            const double mom_t2 = std::max(0.0, num_m) / std::max(1e-12, den_m);
-            const double t2_b = std::max(0.05, std::min(10.0, mom_t2));
-            double xb[3], fb;
-            if (!run_newton_3(t0_init, 1.0, t2_b, true, xb, fb)) return false;
-            if (fb < out_f) {
-                out_x[0] = xb[0]; out_x[1] = xb[1]; out_x[2] = xb[2];
-                out_f = fb;
-            }
-        }
-        return true;
-    }
-
-    double ob4(double v0, double v1, double v2, double v3, bool use_tau) const {
-        double c, dc;
-        cap(v0, c, dc);
-        const double v1c = v1 * c;
-        double f0 = 0.0;
-        if (!robust) {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                const double rb = res_at(k);
-                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk2_at(k) : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                f0 += wnp[k] * (std::log(d) + qp[k] / d);
-            }
-        } else {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                const double rb = res_at(k);
-                double d = v0 + v2 * (lk + v1c * rb) + (use_tau ? v3 * lk2_at(k) : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double c3k = c3_at(k);
-                f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
-            }
-        }
-        if (has_null) {
-            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
-            f0 += w0_n * (std::log(d0) + q0_n / d0);
-        }
-        return f0;
-    }
-
-    void ev4(double v0, double v1, double v2, double v3, bool use_tau, bool use_fi,
-             double& f0_out, double g_out[4], double H_out[4][4]) const {
-        double c, dc;
-        cap(v0, c, dc);
-        const double v1c = v1 * c;
-        const double v2v1dc = v2 * v1 * dc;
-        const double v2c = v2 * c;
-        double f0 = 0.0;
-        double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
-        double h00 = 0.0, h01 = 0.0, h02 = 0.0, h03 = 0.0;
-        double h11 = 0.0, h12 = 0.0, h13 = 0.0;
-        double h22 = 0.0, h23 = 0.0, h33 = 0.0;
-        for (int32_t k = 0; k < m; ++k) {
-            const double lk = lp[k];
-            const double lk2 = lk2_at(k);
-            const double rb = res_at(k);
-            const double lg = lk + v1c * rb;
-            const double qk = qp[k];
-            const double wk = wnp[k];
-            double d = v0 + v2 * lg + (use_tau ? v3 * lk2 : 0.0);
-            if (d < 1e-12) d = 1e-12;
-            const double inv = 1.0 / d;
-            const double inv2 = inv * inv;
-            double gw, hw;
-            if (!robust) {
-                f0 += wk * (std::log(d) + qk * inv);
-                gw = wk * (inv - qk * inv2);
-                hw = use_fi ? (wk * inv2) : (wk * (2.0 * qk * inv - 1.0) * inv2);
-            } else {
-                const double c3k = c3_at(k);
-                const double qd = qk * inv;
-                const double inv_den = 1.0 / (c3k + qd);
-                f0 += wk * (std::log(d) + 4.0 * std::log1p(qd / c3k));
-                gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
-                hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
-                if (use_fi && hw < 1e-14) hw = 1e-14;
-            }
-            const double j0 = 1.0 + v2v1dc * rb;
-            const double j1 = v2c * rb;
-            const double j2 = lg;
-            g0 += gw * j0;
-            g1 += gw * j1;
-            g2 += gw * j2;
-            const double hw0 = hw * j0;
-            const double hw1 = hw * j1;
-            const double hw2 = hw * j2;
-            h00 += hw0 * j0;
-            h01 += hw0 * j1;
-            h02 += hw0 * j2;
-            h11 += hw1 * j1;
-            h12 += hw1 * j2;
-            h22 += hw2 * j2;
-            if (use_tau) {
-                g3 += gw * lk2;
-                h03 += hw0 * lk2;
-                h13 += hw1 * lk2;
-                h23 += hw2 * lk2;
-                h33 += hw * lk2 * lk2;
-            }
-        }
-        if (has_null) {
-            const double d0 = (v0 > 1e-12) ? v0 : 1e-12;
-            const double inv0 = 1.0 / d0;
-            const double inv02 = inv0 * inv0;
-            f0 += w0_n * (std::log(d0) + q0_n * inv0);
-            g0 += w0_n * (inv0 - q0_n * inv02);
-            h00 += use_fi ? (w0_n * inv02) : (w0_n * (2.0 * q0_n * inv0 - 1.0) * inv02);
-        }
-        f0_out = f0;
-        g_out[0] = g0; g_out[1] = g1; g_out[2] = g2; g_out[3] = g3;
-        H_out[0][0] = h00; H_out[0][1] = h01; H_out[0][2] = h02; H_out[0][3] = h03;
-        H_out[1][0] = h01; H_out[1][1] = h11; H_out[1][2] = h12; H_out[1][3] = h13;
-        H_out[2][0] = h02; H_out[2][1] = h12; H_out[2][2] = h22; H_out[2][3] = h23;
-        H_out[3][0] = h03; H_out[3][1] = h13; H_out[3][2] = h23; H_out[3][3] = h33;
-    }
-
-    bool fit_4_mode(bool use_tau, bool has_warm, const double warm3[3],
-                    double out_th[4], double& out_f) const {
-        double x3[3], f3;
-        if (!solve_3_mode(use_tau, has_warm, warm3, x3, f3)) return false;
-        const double a0_3 = x3[0], a1_3 = x3[1], t2_3 = use_tau ? x3[2] : 0.0;
-        double c3_val, dc3_unused;
-        cap(a0_3, c3_val, dc3_unused);
-        if (c3_val <= 1e-6) {
-            out_th[0] = a0_3; out_th[1] = 0.0; out_th[2] = a1_3; out_th[3] = t2_3;
-            out_f = f3;
-            return true;
-        }
-        double dir_res = 0.0;
-        const double sc_res = a1_3 * c3_val;
-        for (int32_t k = 0; k < m; ++k) {
-            const double lk = lp[k];
-            const double qk = qp[k];
-            const double wk = wnp[k];
-            double d3 = a0_3 + a1_3 * lk + (use_tau ? t2_3 * lk2_at(k) : 0.0);
-            if (d3 < 1e-12) d3 = 1e-12;
-            const double inv3 = 1.0 / d3;
-            double gw3;
-            if (!robust) {
-                gw3 = wk * (inv3 - qk * inv3 * inv3);
-            } else {
-                const double qd3 = qk * inv3;
-                gw3 = wk * inv3 * (1.0 - 4.0 * qd3 / (c3_at(k) + qd3));
-            }
-            dir_res += gw3 * (sc_res * res_at(k));
-        }
-        if (dir_res >= 0.0) {
-            out_th[0] = a0_3; out_th[1] = 0.0; out_th[2] = a1_3; out_th[3] = t2_3;
-            out_f = f3;
-            return true;
-        }
-
-        double v0 = std::max(a0_3, 0.0);
-        double v1 = 0.5;
-        double v2 = std::max(a1_3, 1.0);
-        double v3 = use_tau ? std::max(t2_3, 0.0) : 0.0;
-        double f0 = ob4(v0, v1, v2, v3, use_tau);
-        double g[4] = {0.0, 0.0, 0.0, 0.0};
-        double H[4][4];
-        int32_t free_idx[4];
-        int32_t nf = 0;
-
-        for (int iter = 0; iter < 30; ++iter) {
-            ev4(v0, v1, v2, v3, use_tau, false, f0, g, H);
-            nf = 0;
-            if (v0 > 1e-13 || g[0] < 0.0) free_idx[nf++] = 0;
-            if ((v1 > 1e-13 || g[1] < 0.0) && (v1 < 1.0 - 1e-13 || g[1] > 0.0)) free_idx[nf++] = 1;
-            if (v2 > 1.0 + 1e-13 || g[2] < 0.0) free_idx[nf++] = 2;
-            if (use_tau && (v3 > 1e-13 || g[3] < 0.0)) free_idx[nf++] = 3;
-            double max_g = 0.0;
-            for (int32_t i = 0; i < nf; ++i) {
-                const double ag = std::abs(g[free_idx[i]]);
-                if (ag > max_g) max_g = ag;
-            }
-            if (nf == 0 || max_g < 1e-12) break;
-
-            double sf[4];
-            bool ok = solve_spd_small(H, g, free_idx, nf, sf);
-            if (ok) {
-                double dir = 0.0;
-                for (int32_t i = 0; i < nf; ++i) dir += g[free_idx[i]] * sf[i];
-                if (dir >= 0.0) ok = false;
-            }
-            if (!ok) {
-                double f_tmp, g_tmp[4], H_fi[4][4];
-                ev4(v0, v1, v2, v3, use_tau, true, f_tmp, g_tmp, H_fi);
-                if (!solve_spd_small(H_fi, g, free_idx, nf, sf)) break;
-            }
-            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-            for (int32_t i = 0; i < nf; ++i) {
-                if (free_idx[i] == 0) s0 = sf[i];
-                else if (free_idx[i] == 1) s1 = sf[i];
-                else if (free_idx[i] == 2) s2 = sf[i];
-                else s3 = sf[i];
-            }
-            double alpha = 1.0;
-            bool accepted = false;
-            while (alpha > 1e-8) {
-                const double n0 = std::max(v0 + alpha * s0, 0.0);
-                const double n1 = std::min(1.0, std::max(v1 + alpha * s1, 0.0));
-                const double n2 = std::max(v2 + alpha * s2, 1.0);
-                const double n3 = use_tau ? std::max(v3 + alpha * s3, 0.0) : 0.0;
-                const double fn = ob4(n0, n1, n2, n3, use_tau);
-                const double step_m = std::max({std::abs(n0 - v0), std::abs(n1 - v1), std::abs(n2 - v2), std::abs(n3 - v3)});
-                if (fn <= f0 - 1e-15 || (fn <= f0 + 1e-14 * std::max(1.0, std::abs(f0)) && step_m < 1e-7)) {
-                    v0 = n0; v1 = n1; v2 = n2; v3 = n3; f0 = fn;
-                    accepted = true;
-                    break;
-                }
-                alpha *= 0.5;
-            }
-            if (!accepted) break;
-        }
-        double max_g = 0.0;
-        for (int32_t i = 0; i < nf; ++i) {
-            const double ag = std::abs(g[free_idx[i]]);
-            if (ag > max_g) max_g = ag;
-        }
-        if (nf > 0 && max_g >= 1e-10) return false;
-        if (f3 <= f0) {
-            out_th[0] = a0_3; out_th[1] = 0.0; out_th[2] = a1_3; out_th[3] = t2_3;
-            out_f = f3;
-            return true;
-        }
-        double c_f, dc_unused;
-        cap(v0, c_f, dc_unused);
-        out_th[0] = v0; out_th[1] = v1 * c_f * v2; out_th[2] = v2; out_th[3] = v3;
-        out_f = f0;
-        return true;
-    }
-
-    double ob_n0(double v1, double v2, bool use_tau) const {
-        double f0 = 0.0;
-        if (!robust) {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                double d = v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                f0 += wnp[k] * (std::log(d) + qp[k] / d);
-            }
-        } else {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                double d = v1 * lk + (use_tau ? v2 * lk2_at(k) : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double c3k = c3_at(k);
-                f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
-            }
-        }
-        return f0;
-    }
-
-    void ev_n0(double v1, double v2, bool use_tau, bool use_fi,
-               double& f0_out, double g_out[4], double H_out[4][4]) const {
-        double f0 = 0.0;
-        double g1 = 0.0, g2 = 0.0;
-        double h11 = 0.0, h12 = 0.0, h22 = 0.0;
-        if (!robust) {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                const double lk2 = lk2_at(k);
-                const double qk = qp[k];
-                const double wk = wnp[k];
-                double d = v1 * lk + (use_tau ? v2 * lk2 : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double inv = 1.0 / d;
-                const double inv2 = inv * inv;
-                f0 += wk * (std::log(d) + qk * inv);
-                const double gw = wk * (inv - qk * inv2);
-                const double hw = use_fi ? (wk * inv2) : (wk * (2.0 * qk * inv - 1.0) * inv2);
-                g1 += gw * lk;
-                h11 += hw * lk * lk;
-                if (use_tau) {
-                    g2 += gw * lk2;
-                    h12 += hw * lk2 * lk;
-                    h22 += hw * lk2 * lk2;
-                }
-            }
-        } else {
-            for (int32_t k = 0; k < m; ++k) {
-                const double lk = lp[k];
-                const double lk2 = lk2_at(k);
-                const double qk = qp[k];
-                const double wk = wnp[k];
-                const double c3k = c3_at(k);
-                double d = v1 * lk + (use_tau ? v2 * lk2 : 0.0);
-                if (d < 1e-12) d = 1e-12;
-                const double inv = 1.0 / d;
-                const double inv2 = inv * inv;
-                const double qd = qk * inv;
-                const double inv_den = 1.0 / (c3k + qd);
-                f0 += wk * (std::log(d) + 4.0 * std::log1p(qd / c3k));
-                const double gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
-                double hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
-                if (use_fi && hw < 1e-14) hw = 1e-14;
-                g1 += gw * lk;
-                h11 += hw * lk * lk;
-                if (use_tau) {
-                    g2 += gw * lk2;
-                    h12 += hw * lk2 * lk;
-                    h22 += hw * lk2 * lk2;
-                }
-            }
-        }
-        f0_out = f0;
-        g_out[0] = g1; g_out[1] = g2; g_out[2] = 0.0; g_out[3] = 0.0;
-        H_out[0][0] = h11; H_out[0][1] = h12; H_out[0][2] = 0.0; H_out[0][3] = 0.0;
-        H_out[1][0] = h12; H_out[1][1] = h22; H_out[1][2] = 0.0; H_out[1][3] = 0.0;
-        H_out[2][0] = 0.0; H_out[2][1] = 0.0; H_out[2][2] = 0.0; H_out[2][3] = 0.0;
-        H_out[3][0] = 0.0; H_out[3][1] = 0.0; H_out[3][2] = 0.0; H_out[3][3] = 0.0;
-    }
-
-    bool solve_no_a0(double a1_init, double t2_init, bool use_tau,
-                     double& a1_out, double& t2_out, double& f_out) const {
-        double a1 = std::max(a1_init, 1.0);
-        double t2 = use_tau ? std::max(t2_init, 0.0) : 0.0;
-        double f_cur = ob_n0(a1, t2, use_tau);
-        double g[4] = {0.0, 0.0, 0.0, 0.0};
-        double H[4][4];
-        int32_t free_idx[4];
-        int32_t nf = 0;
-
-        for (int iter = 0; iter < 25; ++iter) {
-            ev_n0(a1, t2, use_tau, false, f_cur, g, H);
-            nf = 0;
-            if (a1 > 1.0 + 1e-13 || g[0] < 0.0) free_idx[nf++] = 0;
-            if (use_tau && (t2 > 1e-13 || g[1] < 0.0)) free_idx[nf++] = 1;
-            double max_g = 0.0;
-            for (int32_t i = 0; i < nf; ++i) {
-                const double ag = std::abs(g[free_idx[i]]);
-                if (ag > max_g) max_g = ag;
-            }
-            if (nf == 0 || max_g < 1e-12) break;
-
-            double sf[4];
-            bool ok = solve_spd_small(H, g, free_idx, nf, sf);
-            if (ok) {
-                double dir = 0.0;
-                for (int32_t i = 0; i < nf; ++i) dir += g[free_idx[i]] * sf[i];
-                if (dir >= 0.0) ok = false;
-            }
-            if (!ok) {
-                double f_tmp, g_tmp[4], H_fi[4][4];
-                ev_n0(a1, t2, use_tau, true, f_tmp, g_tmp, H_fi);
-                if (!solve_spd_small(H_fi, g, free_idx, nf, sf)) break;
-            }
-            double s1 = 0.0, s2 = 0.0;
-            for (int32_t i = 0; i < nf; ++i) {
-                if (free_idx[i] == 0) s1 = sf[i];
-                else s2 = sf[i];
-            }
-            double alpha = 1.0;
-            bool accepted = false;
-            while (alpha > 1e-8) {
-                const double n1 = std::max(a1 + alpha * s1, 1.0);
-                const double n2 = use_tau ? std::max(t2 + alpha * s2, 0.0) : 0.0;
-                const double fn = ob_n0(n1, n2, use_tau);
-                const double step_m = std::max(std::abs(n1 - a1), std::abs(n2 - t2));
-                if (fn <= f_cur - 1e-15 || (fn <= f_cur + 1e-14 * std::max(1.0, std::abs(f_cur)) && step_m < 1e-7)) {
-                    a1 = n1; t2 = n2; f_cur = fn;
-                    accepted = true;
-                    break;
-                }
-                alpha *= 0.5;
-            }
-            if (!accepted) break;
-        }
-        double max_g = 0.0;
-        for (int32_t i = 0; i < nf; ++i) {
-            const double ag = std::abs(g[free_idx[i]]);
-            if (ag > max_g) max_g = ag;
-        }
-        a1_out = a1;
-        t2_out = t2;
-        f_out = f_cur;
-        return !(nf > 0 && max_g >= 1e-10);
-    }
-
-    void solve_base_tau(double t2_init, double& t2_out, double& f_out) const {
-        double t2 = std::max(t2_init, 0.0);
-        auto ob0 = [&](double v2) -> double {
-            double f0 = 0.0;
-            if (!robust) {
-                for (int32_t k = 0; k < m; ++k) {
-                    const double lk = lp[k];
-                    double d = lk + v2 * lk2_at(k);
-                    if (d < 1e-12) d = 1e-12;
-                    f0 += wnp[k] * (std::log(d) + qp[k] / d);
-                }
-            } else {
-                for (int32_t k = 0; k < m; ++k) {
-                    const double lk = lp[k];
-                    double d = lk + v2 * lk2_at(k);
-                    if (d < 1e-12) d = 1e-12;
-                    const double c3k = c3_at(k);
-                    f0 += wnp[k] * (std::log(d) + 4.0 * std::log1p(qp[k] / (c3k * d)));
-                }
-            }
-            return f0;
-        };
-
-        double f_cur = ob0(t2);
-        for (int iter = 0; iter < 25; ++iter) {
-            double g_s = 0.0;
-            double h_s = 0.0;
-            double h_fi = 0.0;
-            if (!robust) {
-                for (int32_t k = 0; k < m; ++k) {
-                    const double lk = lp[k];
-                    const double lk2 = lk2_at(k);
-                    const double lk4 = lk2 * lk2;
-                    const double qk = qp[k];
-                    const double wk = wnp[k];
-                    double d = lk + t2 * lk2;
-                    if (d < 1e-12) d = 1e-12;
-                    const double inv = 1.0 / d;
-                    const double inv2 = inv * inv;
-                    const double gw = wk * (inv - qk * inv2);
-                    const double hw = wk * (2.0 * qk * inv - 1.0) * inv2;
-                    g_s += gw * lk2;
-                    h_s += hw * lk4;
-                    h_fi += (wk * inv2) * lk4;
-                }
-            } else {
-                for (int32_t k = 0; k < m; ++k) {
-                    const double lk = lp[k];
-                    const double lk2 = lk2_at(k);
-                    const double lk4 = lk2 * lk2;
-                    const double qk = qp[k];
-                    const double wk = wnp[k];
-                    const double c3k = c3_at(k);
-                    double d = lk + t2 * lk2;
-                    if (d < 1e-12) d = 1e-12;
-                    const double inv = 1.0 / d;
-                    const double inv2 = inv * inv;
-                    const double qd = qk * inv;
-                    const double inv_den = 1.0 / (c3k + qd);
-                    const double gw = wk * inv * (1.0 - 4.0 * qd * inv_den);
-                    const double hw = wk * inv2 * (4.0 * qd * (2.0 * c3k + qd) * (inv_den * inv_den) - 1.0);
-                    g_s += gw * lk2;
-                    h_s += hw * lk4;
-                    h_fi += std::max(hw, 1e-14) * lk4;
-                }
-            }
-            if ((t2 <= 1e-13 && g_s >= 0.0) || std::abs(g_s) < 1e-12) break;
-            if (h_s <= 1e-14) h_s = h_fi;
-            if (h_s <= 1e-18) break;
-            const double step = -g_s / h_s;
-            double alpha = 1.0;
-            bool accepted = false;
-            while (alpha > 1e-8) {
-                const double n2 = std::max(t2 + alpha * step, 0.0);
-                const double fn = ob0(n2);
-                if (fn <= f_cur - 1e-15 || (fn <= f_cur + 1e-14 * std::max(1.0, std::abs(f_cur)) && std::abs(n2 - t2) < 1e-7)) {
-                    t2 = n2;
-                    f_cur = fn;
-                    accepted = true;
-                    break;
-                }
-                alpha *= 0.5;
-            }
-            if (!accepted) break;
-        }
-        t2_out = t2;
-        f_out = f_cur;
-    }
-
-    bool apply_identifiability_shrink(double th[4], double f_full, double w_tot, bool use_tau, bool use_res) const {
-        if (m == 0) {
-            return true;
-        }
-        if (has_null) {
-            const double a0_f = th[0];
-            const double ar_f = th[1];
-            const double a1_f = th[2];
-            const double t2_f = use_tau ? th[3] : 0.0;
-            double w_pos_frac = 0.0;
-            for (int32_t k = 0; k < m; ++k) w_pos_frac += wnp[k];
-            if (w_pos_frac <= 0.0) {
-                return true;
-            }
-            const double inv_wpf = 1.0 / w_pos_frac;
-            const double w_pos = w_tot * w_pos_frac;
-            double mr = 0.0, er2 = 0.0, m2 = 0.0, e22 = 0.0;
-            for (int32_t k = 0; k < m; ++k) {
-                const double uk = wnp[k] * inv_wpf;
-                const double inv_lk = 1.0 / std::max(lp[k], 1e-30);
-                const double vr = res_at(k) * inv_lk;
-                const double v2 = lk2_at(k) * inv_lk;
-                mr += uk * vr;
-                er2 += uk * vr * vr;
-                m2 += uk * v2;
-                e22 += uk * v2 * v2;
-            }
-            double vr_var = 0.0, v2_var = 0.0, cov_r2 = 0.0;
-            for (int32_t k = 0; k < m; ++k) {
-                const double uk = wnp[k] * inv_wpf;
-                const double inv_lk = 1.0 / std::max(lp[k], 1e-30);
-                const double dr = res_at(k) * inv_lk - mr;
-                const double d2 = lk2_at(k) * inv_lk - m2;
-                vr_var += uk * dr * dr;
-                v2_var += uk * d2 * d2;
-                cov_r2 += uk * dr * d2;
-            }
-            const double orth_res = (er2 > 1e-30) ? (vr_var / er2) : 0.0;
-            const double orth_tau1 = (e22 > 1e-30) ? (v2_var / e22) : 0.0;
-            double orth_tau = orth_tau1;
-            if (use_res) {
-                double c_a0, dc_unused;
-                cap(a0_f, c_a0, dc_unused);
-                double orth_tau1r = 0.0;
-                if (vr_var > 1e-30 && e22 > 1e-30) {
-                    const double v2_cond = std::max(0.0, v2_var - (cov_r2 * cov_r2) / vr_var);
-                    orth_tau1r = v2_cond / e22;
-                }
-                orth_tau = (1.0 - c_a0) * orth_tau1 + c_a0 * orth_tau1r;
-            }
-            const double w_res = use_res ? (-std::expm1(-0.5 * w_pos * orth_res)) : 0.0;
-            const double w_tau = use_tau ? (-std::expm1(-0.5 * w_pos * orth_tau)) : 0.0;
-            if ((!use_res || w_res >= 1.0) && (!use_tau || w_tau >= 1.0)) {
-                return true;
-            }
-            double dummy_w[3] = {0.0, 0.0, 0.0};
-            double x3_0[3], f0;
-            if (!solve_3_mode(false, false, dummy_w, x3_0, f0)) return false;
-            const double a0_0 = x3_0[0];
-            const double a1_0 = x3_0[1];
-            if (!use_tau) {
-                th[0] = (1.0 - w_res) * a0_0 + w_res * a0_f;
-                th[1] = w_res * ar_f;
-                th[2] = (1.0 - w_res) * a1_0 + w_res * a1_f;
-                return true;
-            }
-            double a0_01 = a0_0, ar_01 = 0.0, a1_01 = a1_0;
-            if (use_res && w_res > 0.0) {
-                double out1[4], f1_tmp;
-                double w3[3] = {a0_0, a1_0, 0.0};
-                if (!fit_4_mode(false, true, w3, out1, f1_tmp)) return false;
-                if (out1[1] > 0.0) {
-                    a0_01 = (1.0 - w_res) * a0_0 + w_res * out1[0];
-                    ar_01 = w_res * out1[1];
-                    a1_01 = (1.0 - w_res) * a1_0 + w_res * out1[2];
-                }
-            }
-            double th_t[4] = {a0_f, ar_f, a1_f, t2_f};
-            if (use_res) {
-                double x3_t[3], ft;
-                if (!solve_3_mode(true, false, dummy_w, x3_t, ft)) return false;
-                th_t[0] = (1.0 - w_res) * x3_t[0] + w_res * a0_f;
-                th_t[1] = w_res * ar_f;
-                th_t[2] = (1.0 - w_res) * x3_t[1] + w_res * a1_f;
-                th_t[3] = (1.0 - w_res) * x3_t[2] + w_res * t2_f;
-            }
-            th[0] = (1.0 - w_tau) * a0_01 + w_tau * th_t[0];
-            th[1] = (1.0 - w_tau) * ar_01 + w_tau * th_t[1];
-            th[2] = (1.0 - w_tau) * a1_01 + w_tau * th_t[2];
-            th[3] = w_tau * th_t[3];
-            return true;
-        }
-        const double a0_f = th[0];
-        const double ar_f = th[1];
-        const double a1_f = th[2];
-        const double t2_f = use_tau ? th[3] : 0.0;
-        if (a0_f <= 0.0 && (!use_tau || a1_f <= 1.0)) {
-            return true;
-        }
-        double a1_1 = a1_f, t2_1 = t2_f, f1 = f_full;
-        double wa0 = 0.0;
-        if (a0_f > 0.0) {
-            if (!solve_no_a0(a1_f, t2_f + a0_f, use_tau, a1_1, t2_1, f1)) return false;
-            if (use_tau) {
-                double a1_1b, t2_1b, f1b;
-                if (!solve_no_a0(a1_f + a0_f, t2_f, true, a1_1b, t2_1b, f1b)) return false;
-                if (f1b < f1) {
-                    a1_1 = a1_1b; t2_1 = t2_1b; f1 = f1b;
-                }
-            }
-            const double lr_a0 = std::max(0.0, w_tot * (f1 - f_full));
-            wa0 = -std::expm1(-0.5 * lr_a0);
-        }
-        double a1_01 = a1_1;
-        double t2_01 = t2_1;
-        if (use_tau && a1_1 > 1.0) {
-            double t2_0, f0;
-            solve_base_tau(t2_1 + std::max(0.0, a1_1 - 1.0), t2_0, f0);
-            const double lr_a1 = std::max(0.0, w_tot * (f0 - f1));
-            const double wa1 = -std::expm1(-0.5 * lr_a1);
-            a1_01 = (1.0 - wa1) * 1.0 + wa1 * a1_1;
-            t2_01 = (1.0 - wa1) * t2_0 + wa1 * t2_1;
-        }
-        th[0] = wa0 * a0_f;
-        th[1] = wa0 * ar_f;
-        th[2] = (1.0 - wa0) * a1_01 + wa0 * a1_f;
-        if (use_tau) {
-            th[3] = (1.0 - wa0) * t2_01 + wa0 * t2_f;
-        }
-        return true;
-    }
+  }
 };
 
+enum { CLEAN = 0, FLIP = 1, OUTLIER = 2 };
+// UNSEEN: the panel says nothing about the variant. ABSENT: nor was it measured in this data set. FILLED: it was not measured, but
+// others say something about it (Gap)
+enum { KNOWN = 0, UNSEEN = 1, ABSENT = 2, FILLED = 3 };
+// one data set. z: z-scores on the scale of the full sample; own: noise a variant has because it was measured in fewer people,
+// N/n - 1; link, parent, visit: spanning tree; ground: variance per variant of a polygenic background (-1: not
+// known; -1 - n / M: not known, n people, M variants in the genome);
+// r2bar: mean r^2 between variants
+struct Input {
+  const Ref *R, *R2;
+  const D *z, *own, *link;
+  const int *parent, *visit;
+  const signed char* kind;
+  D ground, r2bar;
+  int vary;      // 0: constant n, 1: independent own, 2: nested-cohort own (Cov = R * min(own_i, own_j))
+  const D* know; // several data sets: what this one knows about the effect of every variant, relative to the best one (null: 1)
+};
+// integration grids of the levels and their log priors (lap: shrinkage x LD error, ln: noise)
+struct Grids {
+  const D *a, *phi, *nug, *lap, *ln;
+  int nA, nP, nN;
+};
+struct Model {
+  D s2, pu, v, eps;
+  int states;
+};
+struct Par {
+  D a, phi, nug;
+};
 
-// Implicit QL tridiagonal eigensolver tracking ONLY the first row z[0..m-1] of eigenvectors
-// (exact Golub-Welsch Gauss quadrature nodes d[0..m-1] and weights z[r]^2, O(m^2) flops).
-static void tql_first_row(int32_t m, double* d, double* e, double* z) {
-    if (m <= 0) return;
-    for (int32_t i = 0; i < m; ++i) {
-        z[i] = (i == 0) ? 1.0 : 0.0;
+// one data set given a causal set
+struct Data {
+  const Input in;
+  const Grids G;
+  const Model c;
+  const int p;
+  Panel ld;
+  const D* z0;
+  vector<D> re; // the spanning tree of the measured variants, on which every gap hangs by the variant closest to it: LD with the parent,
+  vector<int> pa, ord; // parent, order in which it was built
+  const signed char* kind;
+  const bool vary, nest;
+  const D lflip;
+  vector<D> alone, odd;
+  vector<D> xx, dim, Eg, VE, er, eq, L2, M2, T2; // nested-cohort shared own-noise buffers (allocated only when nest == true)
+  int ia = 0, ip = 0, iu = 0;
+  int K = 0, g[KM + 1];
+  const D* rg[KM + 1];
+  D T = 0, w[KM + 1], wv[KM + 1], Gi[KM * KM], Gv[KM * KM]; // effects of the signals: exact and with variance v
+  // given g: explained part mu, residual kap (exact) and kv (effects of variance v), signal shares h and hv, LD-error shape q,
+  // shrinkage load ba, own noise passed on by the signals bt
+  vector<D> z, mu, kap, kv, h, hv, q, ba, bt, V;
+  // innovations ed along the tree on predictor ek with weight eb, and their variance loads: sampling eh, own noise ev (ew: of the
+  // signals only), LD error el (eu: per squared residual of the predictor), shrinkage ea and em
+  vector<D> on, ed, eh, ev, ew, el, eu, ea, em, eb;
+  vector<int> ek, pk;
+  // log Bayes factors lbf, log weights lw of the LD-error levels, and work space
+  vector<D> lbf, lw, C0, C1, Nr, Ne, Y2, Mx, Sx, Wv, Pm, Lm, Et, Mm, Me, Lp, Ep, t1, t2, cq, ub, un, pack, tally, pairs;
+  vector<D> pv; // prior variance of an effect at every variant
+  // several data sets: what this one says about the effect lam of a signal at a variant, exp(Bn lam - An lam^2 / 2), at the most probable
+  // LD-error level Lv, and the probability Gn that the reference is right about the variant; Ys: residual of Y2 with its sign
+  vector<D> Ys, An, Bn, Gn, Lv;
+  vector<int> cp, ci, when, lv; // children in the tree, place of a variant in tree order
+  vector<D> own;                // noise a z-score has of its own
+  vector<char> mute, late, has; // variants about which this data set says nothing; gaps whose measured variants have changed their state;
+                                // variants with an innovation (on: only those of measured variants count for anything but their own state)
+  vector<int> due, first, hangs;  // the late ones; the gaps that hang on every variant
+  int top = 0;
+  D steep = 0, hi = 0, hu = 0;
+  vector<signed char> st;
+  vector<char> ing, redo;
+  Data(const Input& i_, const Grids& g_, const Model& m_)
+      : in(i_), G(g_), c(m_), p(i_.R->p), ld(*i_.R), z0(i_.z), re(i_.link, i_.link + p), pa(i_.parent, i_.parent + p), ord(i_.visit, i_.visit + p),
+        kind(i_.kind), vary(i_.vary != 0), nest(i_.vary == 2), lflip(-xlog((D)p)), alone(p), z(i_.z, i_.z + p), mu(p), kap(p), kv(p),
+        h(p), hv(p), q(p), ba(p), bt(p), V((size_t)p * (KM + 1)), on(p), ed(p), eh(p), ev(p), ew(p), el(p), eu(p), ea(p), em(p),
+        eb(p), ek(p), pk(p), lbf(p), lw(g_.nP), C0(p), C1(p), Nr(p), Ne(p), Y2(p), Mx(p), Sx(p), Wv(p), Pm(p), Lm(p), Et(p),
+        Mm(p), Me(p), Lp(p), Ep(p), t1(p), t2(p), cq(p), ub(p), un(p), pack((size_t)p * 14), tally(2 * g_.nP),
+        pairs((size_t)p * 6), cp(p + 1, 0), ci(p), when(p), own(i_.own, i_.own + p), mute(p, 0), late(p, 0), has(p, 0), first(p + 1, 0), st(p, CLEAN), ing(p, 0), redo(p, 0) {
+    std::fill_n(tally.begin(), G.nP, 1.0);
+    for (int j = 0; j < p; j++) alone[j] = wild(j);
+    odd = alone;
+    if (nest) {
+      xx = own;
+      dim = own;
+      Eg.assign((size_t)p * (KM + 1), 0.0);
+      VE.assign((size_t)p * (KM + 1), 0.0);
+      er.assign(p, 0.0);
+      eq.assign(p, 0.0);
+      L2.assign((size_t)p * 5, 0.0);
+      M2.assign((size_t)p * 5, 0.0);
+      T2.assign((size_t)p * 5, 0.0);
     }
-    if (m == 1) return;
-    e[m - 1] = 0.0;
-    const double eps = std::numeric_limits<double>::epsilon();
-    for (int32_t l = 0; l < m; ++l) {
-        int32_t iter = 0;
-        while (true) {
-            int32_t m_idx = l;
-            for (; m_idx < m - 1; ++m_idx) {
-                const double dd = std::abs(d[m_idx]) + std::abs(d[m_idx + 1]);
-                if (std::abs(e[m_idx]) <= eps * dd || std::abs(e[m_idx]) <= 1e-300) {
-                    break;
-                }
-            }
-            if (m_idx == l) break;
-            if (++iter > 40) break;
-            double g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            double r = std::hypot(g, 1.0);
-            g = d[m_idx] - d[l] + e[l] / (g + std::copysign(r, g));
-            double s = 1.0, c = 1.0, p = 0.0;
-            bool broke_early = false;
-            for (int32_t i = m_idx - 1; i >= l; --i) {
-                const double f = s * e[i];
-                const double b = c * e[i];
-                r = std::hypot(f, g);
-                e[i + 1] = r;
-                if (r == 0.0) {
-                    d[i + 1] -= p;
-                    e[m_idx] = 0.0;
-                    broke_early = true;
-                    break;
-                }
-                s = f / r;
-                c = g / r;
-                g = d[i + 1] - p;
-                r = (d[i] - g) * s + 2.0 * c * b;
-                p = s * r;
-                d[i + 1] = g + p;
-                g = c * r - b;
-                const double zi1 = z[i + 1];
-                const double zi = z[i];
-                z[i + 1] = s * zi + c * zi1;
-                z[i] = c * zi - s * zi1;
-            }
-            if (broke_early) continue;
-            d[l] -= p;
-            e[l] = g;
-            e[m_idx] = 0.0;
+    pv.assign(p, c.v);
+    for (vector<D>* a : {&Ys, &An, &Bn, &Gn, &Lv}) a->assign(p, 0);
+    if (in.know)
+      for (int j = 0; j < p; j++) pv[j] *= in.know[j];
+    for (int j = 0; j < p; j++) {
+      mute[j] = kind[j] == ABSENT;
+      if (kind[j] != FILLED) continue;
+      ld.gap[j] = (int)ld.gaps.size();
+      ld.gaps.push_back(closest(j));
+    }
+    for (const Gap& x : ld.gaps)
+      for (int a = 0; a < x.n; a++) first[x.at[a] + 1]++;
+    for (int j = 0; j < p; j++) first[j + 1] += first[j];
+    hangs.resize(first[p]);
+    vector<int> f(first.begin(), first.end() - 1);
+    for (int i = 0; i < (int)ld.gaps.size(); i++)
+      for (int a = 0; a < ld.gaps[i].n; a++) hangs[f[ld.gaps[i].at[a]]++] = i;
+    for (Gap& x : ld.gaps) {
+      if (x.n) pa[x.j] = x.at[0];
+      predict(x);
+    }
+    std::stable_partition(ord.begin(), ord.end(), [&](int j) { return kind[j] != FILLED; });
+    for (int j = 0; j < p; j++) {
+      pk[j] = pa[j] >= 0 ? pa[j] : j;
+      if (pa[j] >= 0) cp[pa[j] + 1]++;
+    }
+    for (int j = 0; j < p; j++) cp[j + 1] += cp[j];
+    vector<int> o(cp.begin(), cp.end() - 1);
+    for (int i = 0; i < p; i++) { // children in the order in which the tree was built
+      const int j = ord[i];
+      when[j] = i;
+      if (pa[j] >= 0) ci[o[pa[j]]++] = j;
+    }
+  }
+  Par par() const { return Par{G.a[ia], G.phi[ip], G.nug[iu]}; }
+  D wild(int j) const { // log prior and density of a z-score that nothing explains
+    const D v = 1 + own[j];
+    return -2 * xlog((D)p) - LPI - 0.5 * xlog(v) - xlog(1 + z[j] * z[j] / v) + LS2PI;
+  }
+  // the measured variants that together say most about variant j, picked among those in strongest LD with it: always the one that
+  // adds most to the share of its variance that is explained
+  Gap closest(int j) const {
+    Gap x;
+    x.j = j;
+    vector<D> r(p);
+    vector<int> o;
+    in.R->fill(j, r.data());
+    for (int i = 0; i < p; i++)
+      if (kind[i] == KNOWN && r[i] != 0) o.push_back(i);
+    const int n = std::min(8 * Gap::M, (int)o.size());
+    std::partial_sort(o.begin(), o.begin() + n, o.end(), [&](int a, int b) {
+      return std::fabs(r[a]) != std::fabs(r[b]) ? std::fabs(r[a]) > std::fabs(r[b]) : a < b;
+    });
+    vector<D> c(n), h(n, 1), L((size_t)n * Gap::M);
+    for (int i = 0; i < n; i++) c[i] = r[o[i]];
+    while (x.n < Gap::M) {
+      int b = -1;
+      D m = 1e-3;
+      for (int i = 0; i < n; i++)
+        if (h[i] > 1e-3 && c[i] * r[o[i]] > 0 && c[i] * c[i] / h[i] > m * (1 + 1e-9)) {
+          m = c[i] * c[i] / h[i];
+          b = i;
         }
+      if (b < 0) break;
+      const D s = std::sqrt(h[b]), y = c[b] / s;
+      for (int i = 0; i < n; i++) {
+        D l = in.R->at(o[i], o[b]);
+        for (int a = 0; a < x.n; a++) l -= L[(size_t)i * Gap::M + a] * L[(size_t)b * Gap::M + a];
+        L[(size_t)i * Gap::M + x.n] = l /= s;
+        c[i] -= l * y;
+        h[i] -= l * l;
+      }
+      h[b] = 0;
+      x.r[x.n] = r[o[b]];
+      x.at[x.n++] = o[b];
     }
-    // Convert to non-negative normalized weights and sort ascending by d
-    double wsum = 0.0;
-    for (int32_t i = 0; i < m; ++i) {
-        z[i] = z[i] * z[i];
-        wsum += z[i];
-    }
-    if (wsum > 0.0) {
-        const double inv_w = 1.0 / wsum;
-        for (int32_t i = 0; i < m; ++i) {
-            z[i] *= inv_w;
+    for (int a = 0; a < x.n; a++)
+      for (int b = 0; b < x.n; b++) x.R[a * Gap::M + b] = in.R->at(x.at[a], x.at[b]);
+    return x;
+  }
+  // a gap given the present states of the measured variants it hangs on: outliers say nothing
+  void predict(Gap& x) {
+    constexpr int M = Gap::M;
+    D A[M * M], I[M * M], v = 0, y = 0;
+    int o[M], n = 0;
+    const int j = x.j;
+    for (int a = 0; a < x.n; a++)
+      if (st[x.at[a]] != OUTLIER) o[n++] = a;
+    // a weighted mean: every weight has the sign of the LD with j. Differences of near copies say much about j in theory, but they hold
+    // little else than the errors of the LD. The variant that would get the other sign most clearly is left out, until there is none
+    for (int out = 0; out >= 0;) {
+      std::fill(x.w, x.w + M, 0.0);
+      for (int a = 0; a < n; a++)
+        for (int b = 0; b < n; b++)
+          A[a * n + b] = nest
+              ? x.R[o[a] * M + o[b]] * (1 + std::min(own[x.at[o[a]]], own[x.at[o[b]]])) + (a == b ? c.eps : 0)
+              : x.R[o[a] * M + o[b]] + (a == b ? own[x.at[o[a]]] + c.eps : 0);
+      out = -1;
+      D s = 0;
+      if (!n || !invert(n, A, I)) break;
+      for (int a = 0; a < n; a++) {
+        for (int b = 0; b < n; b++) x.w[o[a]] += I[a * n + b] * x.r[o[b]];
+        const D u = x.r[o[a]] > 0 ? x.w[o[a]] : -x.w[o[a]];
+        if (u < s) {
+          s = u;
+          out = a;
         }
+      }
+      if (out >= 0) std::copy(o + out + 1, o + n--, o + out);
     }
-    for (int32_t i = 1; i < m; ++i) {
-        const double dk = d[i];
-        const double wk = z[i];
-        int32_t j = i - 1;
-        while (j >= 0 && d[j] > dk) {
-            d[j + 1] = d[j];
-            z[j + 1] = z[j];
-            --j;
-        }
-        d[j + 1] = dk;
-        z[j + 1] = wk;
+    for (int a = 0; a < x.n; a++) {
+      y += x.w[a] * x.r[a];
+      for (int b = 0; b < x.n; b++) v += x.w[a] * x.R[a * M + b] * x.w[b];
     }
-}
-
-
-
-}  // namespace
-
-extern "C" {
-
-// Exact vectorized SER marginal log-BF objective across a prior-variance grid v_grid[0..G-1].
-// Parallelized strictly over disjoint grid indices g in [0, G). Single log1p pass per (g, j).
-void apsidal_ser_grid_f64(
-    const double* a,
-    const double* z2,
-    const double* lp,
-    int32_t m,
-    const double* v_grid,
-    int32_t G,
-    double lp_norm,
-    double* out_obj,
-    int32_t n_threads
-) {
-    if (m <= 0 || G <= 0) {
-        return;
+    z[j] = own[j] = 0;
+    mute[j] = !(v > 0);
+    const D s = mute[j] ? 0 : 1 / std::sqrt(v);
+    for (int a = 0; a < x.n; a++) {
+      x.w[a] *= s;
+      z[j] += x.w[a] * z[x.at[a]];
+      if (!nest) own[j] += x.w[a] * x.w[a] * own[x.at[a]];
     }
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-    #pragma omp parallel num_threads(nt) if(nt > 1 && G >= 4)
-#else
-    (void)n_threads;
+    if (nest) {
+      D on_v = 0;
+      for (int a = 0; a < x.n; a++)
+        for (int b = 0; b < x.n; b++) on_v += x.w[a] * x.w[b] * x.R[a * M + b] * std::min(own[x.at[a]], own[x.at[b]]);
+      own[j] = most(on_v, 0);
+    }
+    pv[j] = c.v * (in.know ? in.know[j] : 1) * most(std::min(y * y * s * s, 1.0), 1e-6); // the share of the information on j that is left
+    odd[j] = alone[j] = wild(j);
+    re[j] = 0;
+    for (int a = 0; a < x.n; a++) re[j] += x.w[a] * x.R[a * M];
+    ld.changed(j);
+  }
+  // the state of a measured variant has changed: so do the gaps that hang on it
+  void touch(int j) {
+    for (int i = first[j]; i < first[j + 1]; i++)
+      if (!late[ld.gaps[hangs[i]].j]) {
+        late[ld.gaps[hangs[i]].j] = 1;
+        due.push_back(hangs[i]);
+      }
+  }
+  // all states at once
+  void take(const vector<signed char>& to) {
+    st = to;
+    for (int j = 0; j < p; j++)
+      if (kind[j] != FILLED) z[j] = st[j] == FLIP ? -z0[j] : z0[j];
+    for (Gap& x : ld.gaps) predict(x);
+  }
+  // predict them anew, except those that carry a signal, whose turn comes when it has moved on; follow: what depends on them, too
+  void renew(bool follow = false) {
+    vector<int> wait, done;
+    for (int i : due) (ing[ld.gaps[i].j] ? wait : done).push_back(i);
+    due = wait;
+    for (int i : done) {
+      predict(ld.gaps[i]);
+      late[ld.gaps[i].j] = 0;
+    }
+    if (!follow || done.empty()) return;
+    for (int a = 0; a < K; a++) rg[a] = ld.row(g[a]);
+    for (int i : done) {
+      const int j = ld.gaps[i].j;
+      project(j, j + 1);
+      if (nest) extra();
+      edge(j);
+    }
+  }
+
+  // condition everything on the z-scores of the causal set gg: exactly for the noise model, and with effects of variance v for
+  // Bayes factors (then the order in which signals are added does not matter)
+  bool cond(const int* gg, int KK) {
+    for (int i = 0; i < K; i++) ing[g[i]] = 0;
+    K = KK;
+    for (int i = 0; i < K; i++) {
+      g[i] = gg[i];
+      ing[gg[i]] = 1;
+    }
+    renew();
+    T = 0;
+    if (K) {
+      D A[KM * KM], u[KM];
+      for (int a = 0; a < K; a++) rg[a] = ld.row(g[a]);
+      for (int a = 0; a < K; a++) {
+        u[a] = z[g[a]];
+        for (int b = 0; b < K; b++) A[a * K + b] = a == b ? 1.0 : rg[a][g[b]];
+      }
+      if (!invert(K, A, Gi)) return false;
+      for (int a = 0; a < K; a++) {
+        w[a] = 0;
+        for (int b = 0; b < K; b++) w[a] += Gi[a * K + b] * u[b];
+        T += w[a] * u[a];
+      }
+      if (T < 0) T = 0;
+      for (int a = 0; a < K; a++)
+        for (int b = 0; b < K; b++) A[a * K + b] = a == b ? 1 + 1 / most(pv[g[a]], w[a] * w[a]) : rg[a][g[b]];
+      if (!invert(K, A, Gv)) return false;
+      for (int a = 0; a < K; a++) {
+        wv[a] = 0;
+        for (int b = 0; b < K; b++) wv[a] += Gv[a * K + b] * u[b];
+      }
+    }
+    project(0, p);
+    if (nest) extra();
+    return true;
+  }
+  void extra() {
+    D S[KM * KM];
+    for (int j = 0; j < p; j++) xx[j] = own[j];
+    for (int a = 0; a < K; a++) {
+      const D *ra = rg[a], ua = own[g[a]];
+      D* e = &Eg[(size_t)a * p];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
 #endif
-    {
-        double stack_buf[2048];
-        std::vector<double> heap_buf;
-        double* buf = stack_buf;
-        if (m > 2048) {
-            heap_buf.resize(static_cast<std::size_t>(m));
-            buf = heap_buf.data();
-        }
-#ifdef _OPENMP
-        #pragma omp for schedule(static)
+      for (int j = 0; j < p; j++) e[j] = ra[j] * (own[j] < ua ? own[j] : ua);
+      for (int b = 0; b < K; b++) S[a * K + b] = e[g[b]];
+    }
+    for (int a = 0; a < K; a++) {
+      const D *Va = &V[(size_t)a * p], *e = &Eg[(size_t)a * p];
+      D* y = &VE[(size_t)a * p];
+      std::fill(y, y + p, 0.0);
+      for (int b = 0; b < K; b++) {
+        const D *Vb = &V[(size_t)b * p], s = S[a * K + b];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
 #endif
-        for (int32_t g = 0; g < G; ++g) {
-            out_obj[g] = ser_grid_eval_one(a, z2, lp, m, v_grid[g], lp_norm, buf);
-        }
-    }
-}
-
-// Fused exact empirical-Bayes single-effect regression (coarse 25 + fine 13 log-grid + posterior).
-// Disjoint OpenMP over grid indices guarantees bit-identity across 1t == Nt.
-void apsidal_ser_step_f64(
-    const double* __restrict__ a,
-    const double* __restrict__ c,
-    const double* __restrict__ log_pi,
-    int32_t p,
-    const double* __restrict__ u25,
-    const double* __restrict__ u13,
-    double* __restrict__ out_alpha,
-    double* __restrict__ out_mu,
-    double* __restrict__ out_mu2,
-    double* __restrict__ out_lbf_var,
-    double* __restrict__ out_lbf_model,
-    double* __restrict__ out_v_opt,
-    int32_t n_threads
-) {
-    if (p <= 0) {
-        *out_lbf_model = 0.0;
-        *out_v_opt = 0.0;
-        return;
-    }
-
-    auto fill_null = [&]() {
-        double mx = -std::numeric_limits<double>::infinity();
-        for (int32_t j = 0; j < p; ++j) {
-            if (log_pi[j] > mx) mx = log_pi[j];
-        }
-        if (!std::isfinite(mx)) {
-            const double inv_p = 1.0 / static_cast<double>(p);
-            for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
-        } else {
-            double s = 0.0;
-            for (int32_t j = 0; j < p; ++j) {
-                const double ex = std::exp(log_pi[j] - mx);
-                out_alpha[j] = ex;
-                s += ex;
-            }
-            if (s <= 0.0 || !std::isfinite(s)) {
-                const double inv_p = 1.0 / static_cast<double>(p);
-                for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
-            } else {
-                const double inv_s = 1.0 / s;
-                for (int32_t j = 0; j < p; ++j) out_alpha[j] *= inv_s;
-            }
-        }
-        for (int32_t j = 0; j < p; ++j) {
-            out_mu[j] = 0.0;
-            out_mu2[j] = 0.0;
-            out_lbf_var[j] = 0.0;
-        }
-        *out_lbf_model = 0.0;
-        *out_v_opt = 0.0;
-    };
-
-    // Stack-backed scratch for p <= 2048 (zero heap malloc on typical fine-mapping loci!)
-    double a_s[2048], z2_s[2048], lp_s[2048];
-    int32_t idx_s[2048];
-    std::vector<double> a_h, z2_h, lp_h;
-    std::vector<int32_t> idx_h;
-    double* a_pos = a_s;
-    double* z2_pos = z2_s;
-    double* lp_pos = lp_s;
-    int32_t* pos_idx = idx_s;
-    if (p > 2048) {
-        a_h.resize(static_cast<std::size_t>(p));
-        z2_h.resize(static_cast<std::size_t>(p));
-        lp_h.resize(static_cast<std::size_t>(p));
-        idx_h.resize(static_cast<std::size_t>(p));
-        a_pos = a_h.data();
-        z2_pos = z2_h.data();
-        lp_pos = lp_h.data();
-        pos_idx = idx_h.data();
-    }
-
-    int32_t m = 0;
-    double v_max = 0.0;
-    double a_min_pos = std::numeric_limits<double>::infinity();
-    double lp_mx = -std::numeric_limits<double>::infinity();
-    for (int32_t j = 0; j < p; ++j) {
-        const double aj = a[j];
-        const double lpj = log_pi[j];
-        if (aj > 1e-12 && std::isfinite(lpj) && lpj > -1e9) {
-            const double cj = c[j];
-            const double z2j = (cj * cj) / aj;
-            const double vm = (z2j > 1.0) ? ((z2j - 1.0) / aj) : 0.0;
-            if (vm > v_max) v_max = vm;
-            if (aj < a_min_pos) a_min_pos = aj;
-            if (lpj > lp_mx) lp_mx = lpj;
-            a_pos[m] = aj;
-            z2_pos[m] = z2j;
-            lp_pos[m] = lpj;
-            pos_idx[m] = j;
-            ++m;
-        }
-    }
-    if (m == 0 || v_max <= 1e-12) {
-        fill_null();
-        return;
-    }
-
-    double lp_acc = 0.0;
-    for (int32_t j = 0; j < m; ++j) {
-        lp_acc += std::exp(lp_pos[j] - lp_mx);
-    }
-    const double lp_norm = lp_mx + std::log(lp_acc);
-
-    const double v_hi = std::max(v_max * 4.0, 1.0 / std::max(a_min_pos, 1e-6));
-    const double v_lo = std::max(1e-6, v_hi * 1e-8);
-    const double log_ratio = std::log(v_hi / v_lo);
-
-    double v_grid[25];
-    double obj_g[25];
-    for (int32_t g = 0; g < 25; ++g) {
-        v_grid[g] = v_lo * std::exp(u25[g] * log_ratio);
-    }
-
-    apsidal_ser_grid_f64(a_pos, z2_pos, lp_pos, m, v_grid, 25, lp_norm, obj_g, n_threads);
-
-    int32_t best_i = 0;
-    double best_obj = obj_g[0];
-    for (int32_t g = 1; g < 25; ++g) {
-        if (obj_g[g] > best_obj) {
-            best_obj = obj_g[g];
-            best_i = g;
-        }
-    }
-    double best_v = v_grid[best_i];
-
-    const int32_t lo_i = (best_i > 0) ? (best_i - 1) : 0;
-    const int32_t hi_i = (best_i < 24) ? (best_i + 1) : 24;
-    const double v_f0 = v_grid[lo_i];
-    const double f_ratio = std::max(v_grid[hi_i] / v_f0, 1.0);
-    const double log_fr = std::log(f_ratio);
-    double v_fine[13];
-    double obj_f[13];
-    for (int32_t g = 0; g < 13; ++g) {
-        v_fine[g] = v_f0 * std::exp(u13[g] * log_fr);
-    }
-
-    apsidal_ser_grid_f64(a_pos, z2_pos, lp_pos, m, v_fine, 13, lp_norm, obj_f, n_threads);
-
-    int32_t bf_i = 0;
-    double bf_obj = obj_f[0];
-    for (int32_t g = 1; g < 13; ++g) {
-        if (obj_f[g] > bf_obj) {
-            bf_obj = obj_f[g];
-            bf_i = g;
-        }
-    }
-    if (bf_obj > best_obj) {
-        best_obj = bf_obj;
-        best_v = v_fine[bf_i];
-    }
-
-    if (best_obj <= 1e-10 || best_v <= 0.0) {
-        fill_null();
-        return;
-    }
-
-    for (int32_t j = 0; j < p; ++j) {
-        out_lbf_var[j] = 0.0;
-        out_mu[j] = 0.0;
-        out_mu2[j] = 0.0;
-        out_alpha[j] = 0.0;
-    }
-
-    double logit_mx = -std::numeric_limits<double>::infinity();
-    for (int32_t t = 0; t < m; ++t) {
-        const int32_t j = pos_idx[t];
-        const double av = a_pos[t] * best_v;
-        const double inv1p = 1.0 / (1.0 + av);
-        const double lv = 0.5 * (-std::log1p(av) + z2_pos[t] * (av * inv1p));
-        const double pv = best_v * inv1p;
-        const double muj = pv * c[j];
-        out_lbf_var[j] = lv;
-        out_mu[j] = muj;
-        out_mu2[j] = muj * muj + pv;
-        const double lg = lp_pos[t] + lv;
-        z2_pos[t] = lg;  // reuse z2_pos buffer to hold logit for active indices
-        if (lg > logit_mx) logit_mx = lg;
-    }
-
-    if (!std::isfinite(logit_mx)) {
-        const double inv_p = 1.0 / static_cast<double>(p);
-        for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
-        *out_lbf_model = logit_mx - lp_norm;
-        *out_v_opt = best_v;
-        return;
-    }
-
-    double sum_ex = 0.0;
-    for (int32_t t = 0; t < m; ++t) {
-        const double ex = std::exp(z2_pos[t] - logit_mx);
-        out_alpha[pos_idx[t]] = ex;
-        sum_ex += ex;
-    }
-    if (sum_ex <= 0.0 || !std::isfinite(sum_ex)) {
-        const double inv_p = 1.0 / static_cast<double>(p);
-        for (int32_t j = 0; j < p; ++j) out_alpha[j] = inv_p;
-    } else {
-        const double inv_s = 1.0 / sum_ex;
-        for (int32_t t = 0; t < m; ++t) {
-            out_alpha[pos_idx[t]] *= inv_s;
-        }
-    }
-    *out_lbf_model = (logit_mx + std::log(sum_ex)) - lp_norm;
-    *out_v_opt = best_v;
-}
-
-// Fused CSR Chebyshev step:
-//   out[i, j] = alpha * sum_{k=indptr[i]}^{indptr[i+1]-1} data[k] * T1[indices[k], j]
-//               + beta * T1[i, j] + gamma * T0[i, j]
-// Disjoint-row OpenMP parallelism guarantees exact 1t == Nt bit-identity.
-void apsidal_csr_cheb_step_f64(
-    const double* __restrict__ data,
-    const int32_t* __restrict__ indices,
-    const int32_t* __restrict__ indptr,
-    int32_t n_rows,
-    int32_t n_cols,
-    const double* __restrict__ T1,
-    const double* __restrict__ T0,
-    double alpha,
-    double beta,
-    double gamma,
-    double* __restrict__ out,
-    int32_t n_threads
-) {
-    if (n_rows <= 0 || n_cols <= 0) {
-        return;
-    }
-    const std::size_t nc = static_cast<std::size_t>(n_cols);
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_rows >= 256)
-#else
-    (void)n_threads;
+        for (int j = 0; j < p; j++) y[j] += s * Vb[j];
+      }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
 #endif
-    for (int32_t i = 0; i < n_rows; ++i) {
-        const int32_t p0 = indptr[i];
-        const int32_t p1 = indptr[i + 1];
-        double* __restrict__ out_i = out + static_cast<std::size_t>(i) * nc;
-        for (std::size_t j = 0; j < nc; ++j) {
-            out_i[j] = 0.0;
-        }
-        for (int32_t k = p0; k < p1; ++k) {
-            const double val = data[k];
-            const double* __restrict__ src = T1 + static_cast<std::size_t>(indices[k]) * nc;
-            for (std::size_t j = 0; j < nc; ++j) {
-                out_i[j] += val * src[j];
-            }
-        }
-        if (gamma != 0.0) {
-            const double* __restrict__ t1_i = T1 + static_cast<std::size_t>(i) * nc;
-            const double* __restrict__ t0_i = T0 + static_cast<std::size_t>(i) * nc;
-            for (std::size_t j = 0; j < nc; ++j) {
-                out_i[j] = alpha * out_i[j] + beta * t1_i[j] + gamma * t0_i[j];
-            }
-        } else if (beta != 0.0) {
-            const double* __restrict__ t1_i = T1 + static_cast<std::size_t>(i) * nc;
-            for (std::size_t j = 0; j < nc; ++j) {
-                out_i[j] = alpha * out_i[j] + beta * t1_i[j];
-            }
-        } else if (alpha != 1.0) {
-            for (std::size_t j = 0; j < nc; ++j) {
-                out_i[j] *= alpha;
-            }
-        }
+      for (int j = 0; j < p; j++) xx[j] += Va[j] * (y[j] - 2 * e[j]);
     }
-}
-
-// Fused exact Itakura-Saito / Student-t3 spectral basis MLE (returns 0 on exact convergence,
-// 1 if Python L-BFGS-B fallback should be invoked).
-int32_t apsidal_matern32_pool_f64(
-    const double* __restrict__ x_sorted,
-    const double* __restrict__ f_in,
-    int32_t m,
-    int32_t n_cols,
-    double inv_h,
-    double* __restrict__ f_out,
-    double* __restrict__ nu_out
-) {
-    if (m <= 0 || n_cols <= 0) return 0;
-    const int32_t nc = n_cols;
-    std::vector<double> s0l((size_t)m * nc, 0.0), s1l((size_t)m * nc, 0.0);
-    std::vector<double> s0r((size_t)m * nc, 0.0), s1r((size_t)m * nc, 0.0);
-    std::vector<double> q0l(m, 0.0), q1l(m, 0.0), q2l(m, 0.0);
-    std::vector<double> q0r(m, 0.0), q1r(m, 0.0), q2r(m, 0.0);
-
-    for (int32_t c = 0; c < nc; ++c) s0l[c] = f_in[c];
-    q0l[0] = 1.0;
-    for (int32_t i = 1; i < m; ++i) {
-        const double dt = (x_sorted[i] - x_sorted[i - 1]) * inv_h;
-        const double e = std::exp(-dt);
-        const double e2 = e * e;
-        const size_t cur = (size_t)i * nc;
-        const size_t prv = (size_t)(i - 1) * nc;
-        for (int32_t c = 0; c < nc; ++c) {
-            s0l[cur + c] = e * s0l[prv + c] + f_in[cur + c];
-            s1l[cur + c] = e * (s1l[prv + c] + dt * s0l[prv + c]);
-        }
-        q0l[i] = e2 * q0l[i - 1] + 1.0;
-        q1l[i] = e2 * (q1l[i - 1] + dt * q0l[i - 1]);
-        q2l[i] = e2 * (q2l[i - 1] + 2.0 * dt * q1l[i - 1] + dt * dt * q0l[i - 1]);
+    for (int j = 0; j < p; j++) {
+      xx[j] = xx[j] > 0 ? xx[j] : 0;
+      dim[j] = xx[j];
     }
-    for (int32_t i = m - 2; i >= 0; --i) {
-        const double dt = (x_sorted[i + 1] - x_sorted[i]) * inv_h;
-        const double e = std::exp(-dt);
-        const double e2 = e * e;
-        const size_t cur = (size_t)i * nc;
-        const size_t nxt = (size_t)(i + 1) * nc;
-        for (int32_t c = 0; c < nc; ++c) {
-            const double t0 = s0r[nxt + c] + f_in[nxt + c];
-            s0r[cur + c] = e * t0;
-            s1r[cur + c] = e * (s1r[nxt + c] + dt * t0);
-        }
-        const double a0 = q0r[i + 1] + 1.0;
-        const double a1 = q1r[i + 1] + dt * a0;
-        const double a2 = q2r[i + 1] + 2.0 * dt * q1r[i + 1] + dt * dt * a0;
-        q0r[i] = e2 * a0;
-        q1r[i] = e2 * a1;
-        q2r[i] = e2 * a2;
+  }
+  D cross(int j, int k, D r) const {
+    D s = r * std::min(own[j], own[k]);
+    for (int a = 0; a < K; a++) {
+      const size_t o = (size_t)a * p;
+      s += V[o + j] * (VE[o + k] - Eg[o + k]) - V[o + k] * Eg[o + j];
     }
-    for (int32_t i = 0; i < m; ++i) {
-        const size_t cur = (size_t)i * nc;
-        const double denom = std::max(s0l[cur] + s1l[cur] + s0r[cur] + s1r[cur], 1e-30);
-        const double inv_d = 1.0 / denom;
-        for (int32_t c = 0; c < nc; ++c) {
-            f_out[cur + c] = (s0l[cur + c] + s1l[cur + c] + s0r[cur + c] + s1r[cur + c]) * inv_d;
-        }
-        const double k2s = std::max((q0l[i] + 2.0 * q1l[i] + q2l[i]) + (q0r[i] + 2.0 * q1r[i] + q2r[i]), 1e-30);
-        nu_out[i] = (denom * denom) / k2s;
+    return s;
+  }
+  // what the signals leave of the variants from .. to
+  void project(int from, int to) {
+    D *m = mu.data(), *mv = kv.data(), *hh = h.data(), *hw = hv.data(), *qq = q.data(), *ab = ba.data(), *ka = kap.data(),
+      *bo = bt.data();
+    const D* zz = z.data();
+    for (int j = from; j < to; j++) {
+      m[j] = mv[j] = qq[j] = ab[j] = bo[j] = 0;
+      hh[j] = hw[j] = 1;
     }
-    return 0;
-}
-
-static int32_t fit_spectral_is_impl(
-    const double* __restrict__ lp,
-    const double* __restrict__ qp,
-    const double* __restrict__ wnp,
-    const double* __restrict__ c3,
-    const double* __restrict__ lp2_p,
-    const double* __restrict__ res_p,
-    int32_t m,
-    int32_t has_null_i,
-    double w0_n,
-    double q0_n,
-    double w_tot,
-    double K,
-    int32_t allow_tau_i,
-    int32_t robust_i,
-    int32_t allow_res_i,
-    int32_t c3_is_vec_i,
-    double* __restrict__ out_th
-) {
-    SpectralISCtx ctx{
-        lp, qp, wnp, c3, lp2_p, res_p, m,
-        has_null_i != 0, w0_n, q0_n, K,
-        robust_i != 0, c3_is_vec_i != 0
-    };
-    const bool allow_tau = (allow_tau_i != 0);
-    const bool allow_res = (allow_res_i != 0);
-    const bool robust = (robust_i != 0);
-    double dummy_w[3] = {0.0, 0.0, 0.0};
-
-    if (!allow_res) {
-        double x3[3], f3;
-        if (!ctx.solve_3_mode(allow_tau, false, dummy_w, x3, f3)) return 1;
-        double th[4] = {x3[0], 0.0, x3[1], allow_tau ? x3[2] : 0.0};
-        if (!ctx.apply_identifiability_shrink(th, f3, w_tot, allow_tau, false)) return 1;
-        out_th[0] = th[0];
-        out_th[1] = th[1];
-        out_th[2] = th[2];
-        if (allow_tau) out_th[3] = th[3];
-        return 0;
-    }
-    if (!allow_tau) {
-        double th[4], f0;
-        if (!ctx.fit_4_mode(false, false, dummy_w, th, f0)) return 1;
-        if (!ctx.apply_identifiability_shrink(th, f0, w_tot, false, true)) return 1;
-        out_th[0] = th[0]; out_th[1] = th[1]; out_th[2] = th[2];
-        return 0;
-    }
-    double th_tau[4], f_tau;
-    if (!ctx.fit_4_mode(true, false, dummy_w, th_tau, f_tau)) return 1;
-    if (!ctx.apply_identifiability_shrink(th_tau, f_tau, w_tot, true, true)) return 1;
-    if (robust || th_tau[3] <= 0.0) {
-        out_th[0] = th_tau[0]; out_th[1] = th_tau[1]; out_th[2] = th_tau[2]; out_th[3] = th_tau[3];
-        return 0;
-    }
-    double th_no[4], f_notau;
-    double warm[3] = {th_tau[0], th_tau[2], 0.0};
-    if (!ctx.fit_4_mode(false, true, warm, th_no, f_notau)) return 1;
-    const double lr_stat = std::max(0.0, w_tot * (f_notau - f_tau));
-    out_th[0] = th_tau[0];
-    out_th[1] = th_tau[1];
-    out_th[2] = th_tau[2];
-    out_th[3] = sigmoid_f64(lr_stat) * th_tau[3];
-    return 0;
-}
-
-int32_t apsidal_fit_spectral_is_f64(
-    const double* __restrict__ lp,
-    const double* __restrict__ qp,
-    const double* __restrict__ wnp,
-    const double* __restrict__ c3,
-    int32_t m,
-    int32_t has_null_i,
-    double w0_n,
-    double q0_n,
-    double w_tot,
-    double K,
-    int32_t allow_tau_i,
-    int32_t robust_i,
-    int32_t allow_res_i,
-    int32_t c3_is_vec_i,
-    double* __restrict__ out_th
-) {
-    return fit_spectral_is_impl(
-        lp, qp, wnp, c3, nullptr, nullptr, m, has_null_i, w0_n, q0_n, w_tot, K,
-        allow_tau_i, robust_i, allow_res_i, c3_is_vec_i, out_th
-    );
-}
-
-int32_t apsidal_fit_spectral_is_basis_f64(
-    const double* __restrict__ lp,
-    const double* __restrict__ qp,
-    const double* __restrict__ wnp,
-    const double* __restrict__ c3,
-    const double* __restrict__ lp2_p,
-    const double* __restrict__ res_p,
-    int32_t m,
-    int32_t has_null_i,
-    double w0_n,
-    double q0_n,
-    double w_tot,
-    double K,
-    int32_t allow_tau_i,
-    int32_t robust_i,
-    int32_t allow_res_i,
-    int32_t c3_is_vec_i,
-    double* __restrict__ out_th
-) {
-    return fit_spectral_is_impl(
-        lp, qp, wnp, c3, lp2_p, res_p, m, has_null_i, w0_n, q0_n, w_tot, K,
-        allow_tau_i, robust_i, allow_res_i, c3_is_vec_i, out_th
-    );
-}
-
-// Single-pass zero-allocation dense LD validation.
-// Returns: 0 = ok, 1 = non-finite, 2 = asymmetric, 3 = non-unit diagonal, 4 = entry outside [-1, 1].
-int32_t apsidal_validate_dense_ld_f64(const double* __restrict__ R, int32_t p) {
-    if (p <= 0) return 0;
-    const std::size_t ps = static_cast<std::size_t>(p);
-    bool asym = false;
-    bool bad_diag = false;
-    bool bad_range = false;
-    for (int32_t i = 0; i < p; ++i) {
-        const double* row_i = R + static_cast<std::size_t>(i) * ps;
-        const double dii = row_i[i];
-        if (!std::isfinite(dii)) return 1;
-        if (std::abs(dii - 1.0) > 1e-3) bad_diag = true;
-        if (std::abs(dii) > 1.0 + 1e-3) bad_range = true;
-        for (int32_t j = i + 1; j < p; ++j) {
-            const double rij = row_i[j];
-            const double rji = R[static_cast<std::size_t>(j) * ps + static_cast<std::size_t>(i)];
-            if (!std::isfinite(rij) || !std::isfinite(rji)) return 1;
-            if (std::abs(rij - rji) > 1e-3) asym = true;
-            if (std::abs(rij) > 1.0 + 1e-3 || std::abs(rji) > 1.0 + 1e-3) bad_range = true;
-        }
-    }
-    // Preserve exact error precedence of validate_z_R: finite -> symmetric -> unit diag -> [-1, 1]
-    if (asym) return 2;
-    if (bad_diag) return 3;
-    if (bad_range) return 4;
-    return 0;
-}
-
-// Exact all-pairs (i != j) overlap-adjusted 2x2 bivariate H3 logsumexp, returning one
-// exact row reduction per i in [0, k1-1]. Zero O(k1 * k2) heap allocation.
-// Parallelized strictly over disjoint row indices i for exact 1t == Nt bit-identity.
-void apsidal_coloc_h3_rows_f64(
-    const double* m11,
-    const double* m22,
-    const double* s1,
-    const double* s2,
-    const double* lp1,
-    const double* lp2,
-    const double* A12,
-    const int64_t* idx1,
-    const int64_t* idx2,
-    int32_t k1,
-    int32_t k2,
-    double sqrt_v12,
-    double* out_row_lse,
-    int32_t n_threads
-) {
-    if (k1 <= 0 || k2 <= 0) {
-        return;
-    }
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-    #pragma omp parallel num_threads(nt) if(nt > 1 && k1 >= 16)
-#else
-    (void)n_threads;
+    for (int a = 0; a < K; a++) {
+      const D t = w[a], tv = wv[a], w2 = t * t;
+      D* Va = &V[(size_t)a * p];
+      const D* ra = rg[a];
+      for (int j = from; j < to; j++) Va[j] = 0;
+      for (int b = 0; b < K; b++) {
+        const D *rb = rg[b], x = Gi[a * K + b], y = Gv[a * K + b];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
 #endif
-    {
-        double stack_buf[512];
-        std::vector<double> heap_buf;
-        double* buf = stack_buf;
-        if (k2 > 512) {
-            heap_buf.resize(static_cast<std::size_t>(k2));
-            buf = heap_buf.data();
+        for (int j = from; j < to; j++) {
+          Va[j] += x * rb[j];
+          hw[j] -= y * ra[j] * rb[j];
         }
-#ifdef _OPENMP
-        #pragma omp for schedule(static)
+      }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
 #endif
-        for (int32_t i = 0; i < k1; ++i) {
-            const double a_i = m11[i];
-            const double s1_i = s1[i];
-            const double s1_sq = s1_i * s1_i;
-            const double lp1_i = lp1[i];
-            const int64_t id_i = idx1[i];
-            const double* row_a12 = A12 + static_cast<std::size_t>(i) * static_cast<std::size_t>(k2);
-
-            double mx = -std::numeric_limits<double>::infinity();
-            for (int32_t j = 0; j < k2; ++j) {
-                if (id_i == idx2[j]) {
-                    buf[j] = -std::numeric_limits<double>::infinity();
-                    continue;
-                }
-                const double b_j = m22[j];
-                const double m12 = row_a12[j] * sqrt_v12;
-                double det = a_i * b_j - m12 * m12;
-                if (det < 1e-12) {
-                    det = 1e-12;
-                }
-                const double s2_j = s2[j];
-                const double quad = (b_j * s1_sq + a_i * (s2_j * s2_j) - 2.0 * m12 * s1_i * s2_j) / det;
-                const double val = 0.5 * (-std::log(det) + quad) + lp1_i + lp2[j];
-                buf[j] = val;
-                if (val > mx) {
-                    mx = val;
-                }
-            }
-            if (!std::isfinite(mx)) {
-                out_row_lse[i] = mx;
-                continue;
-            }
-            double acc = 0.0;
-            for (int32_t j = 0; j < k2; ++j) {
-                if (id_i != idx2[j]) {
-                    acc += std::exp(buf[j] - mx);
-                }
-            }
-            out_row_lse[i] = mx + std::log(acc);
+      for (int j = from; j < to; j++) {
+        const D x = std::fabs(ra[j]);
+        m[j] += t * ra[j];
+        mv[j] += tv * ra[j];
+        hh[j] -= ra[j] * Va[j];
+        qq[j] += w2 * x * (1 - 0.5 * x) / (1 + x);
+        ab[j] += Va[j] * Va[j];
+      }
+      if (vary && !nest)
+        for (int j = from; j < to; j++) bo[j] += Va[j] * Va[j] * own[g[a]];
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+    for (int j = from; j < to; j++) {
+      hh[j] = hh[j] < 0 ? 0 : hh[j];
+      hw[j] = hw[j] < hh[j] ? hh[j] : hw[j];
+      ab[j] += 1 - hh[j];
+      mv[j] = zz[j] - mv[j];
+      ka[j] = zz[j] - m[j];
+    }
+  }
+  // the first variant in tree order that hangs on outlier n directly or through other outliers; -1: none
+  int heir(int n) const {
+    int b = -1;
+    for (int i = cp[n]; i < cp[n + 1] && (b < 0 || when[ci[i]] < when[b]); i++) {
+      if (kind[ci[i]] == FILLED) break; // they come last, and take nobody's place
+      const int x = st[ci[i]] == OUTLIER ? heir(ci[i]) : ci[i];
+      if (x >= 0 && (b < 0 || when[x] < when[b])) b = x;
+    }
+    return b;
+  }
+  // the variant that predicts j: its parent in the tree. The place of an outlier is taken by its heir, the variant closest to it,
+  // so that what hung on the outlier stays linked. Exact if correlations multiply along the tree and it does not branch there
+  int anchor(int j) const {
+    int k = pa[j];
+    while (k >= 0 && st[k] == OUTLIER) {
+      const int x = heir(k);
+      if (x >= 0 && x != j) return x;
+      k = pa[k];
+    }
+    return k;
+  }
+  // innovation of variant j given the variant that predicts it and g, with the load of every noise source
+  void edge(int j) {
+    has[j] = !(ing[j] || mute[j] || kind[j] == UNSEEN || st[j] == OUTLIER);
+    on[j] = has[j] && kind[j] == KNOWN;
+    if (!has[j]) {
+      ed[j] = 0;
+      eh[j] = 1;
+      ev[j] = ew[j] = 0;
+      el[j] = ea[j] = em[j] = eb[j] = 0;
+      ek[j] = -1;
+      return;
+    }
+    const int k = anchor(j);
+    const D Tj = T + c.s2 * q[j];
+    if (k < 0 || ing[k] || kind[k] || (nest ? (h[k] + xx[k]) : h[k]) < 1e-4) {
+      ed[j] = kap[j];
+      eh[j] = h[j];
+      ew[j] = nest ? 0 : bt[j];
+      ev[j] = nest ? xx[j] : own[j] + bt[j];
+      if (nest) {
+        er[j] = 0;
+        eq[j] = xx[j];
+      }
+      el[j] = h[j] * Tj;
+      ea[j] = ba[j];
+      em[j] = mu[j] * mu[j];
+      eb[j] = 0;
+      ek[j] = -1;
+      return;
+    }
+    const D r = k == pa[j] ? re[j] : ld.at(k, j);
+    D H = r;
+    for (int a = 0; a < K; a++) H -= rg[a][j] * V[(size_t)a * p + k];
+    const D bx = h[k] >= 1e-4 ? H / h[k] : 0, hj = most(h[j] - bx * H, 0);
+    const D X = nest ? cross(j, k, r) : 0, be = nest ? (H + X) / (h[k] + xx[k]) : bx, d = kap[j] - be * kap[k];
+    D c2 = 0, o2 = 0;
+    for (int a = 0; a < K; a++) {
+      const D x = V[(size_t)a * p + j] - be * V[(size_t)a * p + k];
+      c2 += x * x;
+      if (!nest) o2 += x * x * own[g[a]];
+    }
+    const D m = z[j] - d;
+    ed[j] = d;
+    eh[j] = hj;
+    ew[j] = nest ? 0 : o2;
+    ev[j] = nest ? most(h[j] + xx[j] - be * (H + X) - hj, 0) : own[j] + be * be * own[k] + o2;
+    if (nest) {
+      er[j] = xx[k] > 1e-12 ? X / xx[k] : 0;
+      eq[j] = most(xx[j] - er[j] * X, 0);
+    }
+    eu[j] = h[k] >= 1e-4 ? hj * (1 + c.s2 * skew(r)) / h[k] : 0;
+    el[j] = hj * Tj + eu[j] * kap[k] * kap[k];
+    ea[j] = 1 - hj + be * be + c2;
+    em[j] = m * m;
+    eb[j] = bx;
+    ek[j] = k;
+  }
+  // all innovations: the regular case in vector form, exceptions one by one
+  void edges() {
+    const int* k_ = pk.data();
+    D *H = t1.data(), *c2 = t2.data(), *be = eb.data();
+    const D *hh = h.data(), *ka = kap.data(), *qq = q.data(), *zz = z.data(), *re_ = re.data();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+    for (int j = 0; j < p; j++) {
+      H[j] = re_[j];
+      c2[j] = 0;
+    }
+    for (int a = 0; a < K; a++) {
+      const D *ra = rg[a], *Va = &V[(size_t)a * p];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+      for (int j = 0; j < p; j++) H[j] -= ra[j] * Va[k_[j]];
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+    for (int j = 0; j < p; j++) be[j] = hh[k_[j]] >= 1e-4 ? H[j] / hh[k_[j]] : 0;
+    if (nest) {
+      edges_shared(H, c2);
+      return;
+    }
+    for (int a = 0; a < K; a++) {
+      const D* Va = &V[(size_t)a * p];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+      for (int j = 0; j < p; j++) {
+        const D x = Va[j] - be[j] * Va[k_[j]];
+        c2[j] += x * x;
+      }
+    }
+    if (vary) {
+      for (int j = 0; j < p; j++) ew[j] = 0;
+      for (int a = 0; a < K; a++) {
+        const D *Va = &V[(size_t)a * p], oa = own[g[a]];
+        for (int j = 0; j < p; j++) {
+          const D x = Va[j] - be[j] * Va[k_[j]];
+          ew[j] += x * x * oa;
+        }
+      }
+      for (int j = 0; j < p; j++) ev[j] = own[j] + be[j] * be[j] * own[k_[j]] + ew[j];
+    }
+    D *o = on.data(), *d_ = ed.data(), *e_ = eh.data(), *l_ = el.data(), *a_ = ea.data(), *m_ = em.data(), *u_ = eu.data();
+    int* ek_ = ek.data();
+    const D TT = T, ss = c.s2;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+    for (int j = 0; j < p; j++) {
+      const int k = k_[j];
+      const D b = be[j], hj = most(hh[j] - b * H[j], 0), d = ka[j] - b * ka[k], x = std::fabs(re_[j]),
+              sk = x * (1 - 0.5 * x) / (1 + x), m = zz[j] - d, u = hj * (1 + ss * sk) / most(hh[k], 1e-4);
+      o[j] = 1;
+      d_[j] = d;
+      e_[j] = hj;
+      u_[j] = u;
+      l_[j] = hj * (TT + ss * qq[j]) + u * ka[k] * ka[k];
+      a_[j] = 1 - hj + b * b + c2[j];
+      m_[j] = m * m;
+      ek_[j] = k;
+    }
+    for (int j = 0; j < p; j++) {
+      const int k = pa[j];
+      has[j] = 1;
+      if (k < 0 || ing[j] || mute[j] || kind[j] == UNSEEN || st[j] == OUTLIER || ing[k] || kind[k] || st[k] == OUTLIER || hh[k] < 1e-4)
+        edge(j);
+      else
+        o[j] = kind[j] == KNOWN;
+    }
+  }
+  void edges_shared(const D* H, D* c2) {
+    const int* k_ = pk.data();
+    D *X = Wv.data(), *b2 = Pm.data();
+    for (int j = 0; j < p; j++) X[j] = re[j] * std::min(own[j], own[k_[j]]);
+    for (int a = 0; a < K; a++) {
+      const D *Va = &V[(size_t)a * p], *Y = &VE[(size_t)a * p], *e = &Eg[(size_t)a * p];
+      for (int j = 0; j < p; j++) X[j] += Va[j] * (Y[k_[j]] - e[k_[j]]) - Va[k_[j]] * e[j];
+    }
+    for (int j = 0; j < p; j++) b2[j] = (H[j] + X[j]) / most(h[k_[j]] + xx[k_[j]], 1e-4);
+    for (int a = 0; a < K; a++) {
+      const D* Va = &V[(size_t)a * p];
+      for (int j = 0; j < p; j++) {
+        const D x = Va[j] - b2[j] * Va[k_[j]];
+        c2[j] += x * x;
+      }
+    }
+    for (int j = 0; j < p; j++) {
+      const int k = k_[j];
+      const D b = b2[j], hj = most(h[j] - eb[j] * H[j], 0), d = kap[j] - b * kap[k], m = z[j] - d,
+              u = h[k] >= 1e-4 ? hj * (1 + c.s2 * skew(re[j])) / h[k] : 0;
+      has[j] = 1;
+      on[j] = kind[j] == KNOWN;
+      ed[j] = d;
+      eh[j] = hj;
+      eu[j] = u;
+      ew[j] = 0;
+      ev[j] = most(h[j] + xx[j] - b * (H[j] + X[j]) - hj, 0);
+      el[j] = hj * (T + c.s2 * q[j]) + u * kap[k] * kap[k];
+      ea[j] = 1 - hj + b * b + c2[j];
+      em[j] = m * m;
+      ek[j] = k;
+      er[j] = xx[k] > 1e-12 ? X[j] / xx[k] : 0;
+      eq[j] = most(xx[j] - er[j] * X[j], 0);
+    }
+    for (int j = 0; j < p; j++) {
+      const int k = pa[j];
+      if (k < 0 || ing[j] || mute[j] || kind[j] == UNSEEN || st[j] == OUTLIER || ing[k] || kind[k] || st[k] == OUTLIER || (h[k] + xx[k]) < 1e-4)
+        edge(j);
+    }
+  }
+  D evar(int j, const Par& t) const {
+    return eh[j] + ev[j] + t.phi * el[j] + (t.a + t.nug) * ea[j] + (SQA * t.a * t.a + 0.5 * SQN * t.nug * t.nug) * em[j] + c.eps;
+  }
+  D l1(int j, const Par& t) const {
+    if (!has[j]) return 0;
+    const D v = evar(j, t);
+    return -0.5 * (xlog(v) + ed[j] * ed[j] / v);
+  }
+  // log likelihood of the innovations along a grid of one level, everything else fixed (t). which: 0 shrinkage, 1 LD error, 2
+  // noise of its own, 3 only t itself
+  void along(Par t, int which, const D* grid, int n, D* L) {
+    const D *o = on.data(), *d = ed.data(), *hh = eh.data(), *l = el.data(), *aa = ea.data(), *f = em.data(), *e1 = ev.data(),
+            *x = which == 1 ? l : aa, *y = which == 1 ? on.data() : f;
+    D *v0 = t1.data(), *dd = t2.data(), *x1 = Lp.data(), *x2 = Ep.data();
+    const D ph = which == 1 ? 0 : t.phi,
+            A = which == 0   ? t.nug
+                : which == 2 ? t.a
+                             : t.a + t.nug,
+            A2 = (which == 0 ? 0 : SQA * t.a * t.a) + (which == 2 ? 0 : 0.5 * SQN * t.nug * t.nug), e = c.eps;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+    for (int j = 0; j < p; j++) {
+      v0[j] = o[j] * (hh[j] + e1[j] + ph * l[j] + A * aa[j] + A2 * f[j] + e) + (1 - o[j]);
+      dd[j] = o[j] * d[j] * d[j];
+      x1[j] = o[j] * x[j];
+      x2[j] = o[j] * y[j];
+    }
+    for (int i = 0; i < n; i++) {
+      const D g_ = which == 3 ? 0 : grid[i], g2_ = which == 0 ? SQA * g_ * g_ : which == 2 ? 0.5 * SQN * g_ * g_ : 0;
+      D r = 0;
+      for (int q = 0; q < p; q += 32) {
+        const int m = std::min(q + 32, p);
+        D P = 1, Q = 0; // one logarithm per 32 variances
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(* : P) reduction(+ : Q)
+#endif
+        for (int j = q; j < m; j++) {
+          const D v = v0[j] + g_ * x1[j] + g2_ * x2[j];
+          P *= v;
+          Q += dd[j] / v;
+        }
+        r += Q;
+        if (P > 1e-290 && P < 1e290)
+          r += xlog(P);
+        else
+          for (int j = q; j < m; j++) r += xlog(v0[j] + g_ * x1[j] + g2_ * x2[j]);
+      }
+      L[i] = -0.5 * r;
+    }
+  }
+  D loglik(const Par& t) {
+    D L;
+    along(t, 3, nullptr, 1, &L);
+    return L;
+  }
+  // per-variant noise removed by belief propagation on the tree: what the neighbours add is expressed as one equivalent
+  // observation per variant, residual y_j with noise Ne_j in place of kv_j with noise Nr_j
+  void denoise(const Par& t) {
+    const D A2 = SQA * t.a * t.a, N2 = 0.25 * SQN * t.nug * t.nug;
+    for (int i = 0; i < p; i++) {
+      const int j = ord[i];
+      if (on[j] == 0) continue;
+      const D W =
+          most(eh[j] + ew[j] + t.phi * el[j] + t.a * ea[j] + A2 * em[j] + c.eps + t.nug * (ea[j] - 1 - eb[j] * eb[j]), 1e-7);
+      Wv[j] = W;
+      Pm[j] = ek[j] < 0 ? W : eb[j] * eb[j] * Pm[ek[j]] + W;
+      const D n = 1 / (own[j] + t.nug + N2 * z[j] * z[j] + 1e-9);
+      Lm[j] = n;
+      Et[j] = kv[j] * n;
+    }
+    for (int i = p - 1; i >= 0; i--) {
+      const int j = ord[i];
+      if (on[j] == 0 || ek[j] < 0) continue;
+      const D d = eb[j] / (1 + Wv[j] * Lm[j]);
+      Mm[j] = eb[j] * Lm[j] * d;
+      Me[j] = Et[j] * d;
+      Lm[ek[j]] += Mm[j];
+      Et[ek[j]] += Me[j];
+    }
+    for (int i = 0; i < p; i++) {
+      const int j = ord[i];
+      if (on[j] == 0) {
+        Ne[j] = Nr[j];
+        Ys[j] = kv[j];
+        Y2[j] = kv[j] * kv[j];
+        continue;
+      }
+      if (ek[j] < 0) {
+        Lp[j] = Lm[j] + 1 / Pm[j];
+        Ep[j] = Et[j];
+      } else {
+        const int k = ek[j];
+        const D x = 1 / (Lp[k] - Mm[j]), Q = eb[j] * eb[j] * x + Wv[j];
+        Lp[j] = Lm[j] + 1 / Q;
+        Ep[j] = Et[j] + eb[j] * (Ep[k] - Me[j]) * x / Q;
+      }
+      const D prec = most(Lp[j] - 1 / Pm[j], 1e-9), y = Ep[j] / prec;
+      Ne[j] = 1 / prec;
+      Ys[j] = y;
+      Y2[j] = y * y;
+    }
+  }
+  void denoise_shared(const Par& t) {
+    const D A2 = SQA * t.a * t.a, N2 = 0.25 * SQN * t.nug * t.nug, tiny = 1e-9;
+    for (int i = 0; i < p; i++) {
+      const int j = ord[i];
+      if (on[j] == 0) continue;
+      const D W = most(eh[j] + t.phi * el[j] + t.a * ea[j] + A2 * em[j] + c.eps, 1e-7),
+              n = 1 / (t.nug + N2 * z[j] * z[j] + 1e-7);
+      Wv[j] = W;
+      Pm[j] = ek[j] < 0 ? W : eb[j] * eb[j] * Pm[ek[j]] + W;
+      D* L = &L2[(size_t)j * 5];
+      L[0] = L[1] = L[2] = n;
+      L[3] = L[4] = n * kv[j];
+    }
+    for (int i = p - 1; i >= 0; i--) {
+      const int j = ord[i];
+      if (on[j] == 0 || ek[j] < 0) continue;
+      const D *L = &L2[(size_t)j * 5], W = Wv[j], Q = eq[j] + tiny, a = L[0], b = L[1], d = L[2], e = most(a * d - b * b, 0.0),
+              f = 1 / (1 + a * W + d * Q + W * Q * e), B = eb[j], R = er[j];
+      D *M = &M2[(size_t)j * 5], *P = &L2[(size_t)ek[j] * 5];
+      M[0] = B * B * (a + Q * e) * f;
+      M[1] = B * R * b * f;
+      M[2] = R * R * (d + W * e) * f;
+      M[3] = B * ((1 + d * Q) * L[3] - b * Q * L[4]) * f;
+      M[4] = R * ((1 + a * W) * L[4] - b * W * L[3]) * f;
+      for (int q_ = 0; q_ < 5; q_++) P[q_] += M[q_];
+    }
+    for (int i = 0; i < p; i++) {
+      const int j = ord[i];
+      if (on[j] == 0) {
+        Ne[j] = Nr[j];
+        Ys[j] = kv[j];
+        Y2[j] = kv[j] * kv[j];
+        continue;
+      }
+      D* S = &T2[(size_t)j * 5];
+      const D* L = &L2[(size_t)j * 5];
+      if (ek[j] < 0) {
+        S[0] = L[0] + 1 / Wv[j];
+        S[1] = L[1];
+        S[2] = L[2] + 1 / (eq[j] + tiny);
+        S[3] = L[3];
+        S[4] = L[4];
+      } else {
+        const D *P = &T2[(size_t)ek[j] * 5], *M = &M2[(size_t)j * 5], B = eb[j], R = er[j];
+        const D a = P[0] - M[0], b = P[1] - M[1], d = P[2] - M[2], u = P[3] - M[3], v = P[4] - M[4],
+                f = 1 / most(a * d - b * b, 1e-300);
+        const D cx = d * f, cy = a * f, cc = -b * f, mx = B * (cx * u + cc * v), my = R * (cc * u + cy * v);
+        const D sx = B * B * cx + Wv[j], sy = R * R * cy + eq[j] + tiny, sc = B * R * cc,
+                s = 1 / most(sx * sy - sc * sc, 1e-300);
+        S[0] = L[0] + sy * s;
+        S[1] = L[1] - sc * s;
+        S[2] = L[2] + sx * s;
+        S[3] = L[3] + (sy * mx - sc * my) * s;
+        S[4] = L[4] + (sx * my - sc * mx) * s;
+      }
+      const D f = most(S[0] * S[2] - S[1] * S[1], 1e-300), pr = f / S[2], y = (S[3] - S[1] / S[2] * S[4]);
+      const D prec = most(pr - 1 / Pm[j], 1e-9), y_hat = y / prec;
+      Ne[j] = 1 / prec;
+      Ys[j] = y_hat;
+      Y2[j] = y_hat * y_hat;
+    }
+  }
+  // log posterior of the LD-error level given the causal set, at the present shrinkage and noise; returns the log likelihood of
+  // the region given the causal set, averaged over the levels
+  D weigh() {
+    Par t = par();
+    along(t, 1, G.phi, G.nP, lw.data());
+    for (int i = 0; i < G.nP; i++) lw[i] += G.lap[ia * G.nP + i];
+    return norm();
+  }
+  D norm() {
+    D m = NONE, y = 0;
+    for (D x : lw) m = most(m, x);
+    for (D x : lw) y += xexp(x - m);
+    m += xlog(y);
+    for (D& x : lw) x -= m;
+    return m;
+  }
+  // Bayes factor of one more signal at j, averaged over the LD-error level: density of the residual with a signal over density
+  // without, both (1 - pu) x "the reference is right about j" + pu x "it overstates the LD of j with the causal set by an unknown
+  // factor". loads: what the densities are made of; own noise is replaced by what the neighbours leave of it
+  void loads(bool all = true) {
+    const Par t = par();
+    const D *kw = kv.data(), *hw = hv.data(), *hh = h.data(), *bo = bt.data(), *ow = nest ? dim.data() : own.data(), *qq = q.data(), *ab = ba.data(),
+            *m = mu.data(), *zz = z.data();
+    D *c0 = C0.data(), *c1 = C1.data(), *nr = Nr.data(), *ne = Ne.data(), *y2 = Y2.data(), *ys = Ys.data();
+    const D a = t.a, A2 = SQA * t.a * t.a, e = c.eps, TT = T, s2 = c.s2, nu = t.nug, N2 = 0.25 * SQN * nu * nu;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+    for (int j = 0; j < p; j++) {
+      c0[j] = hw[j] + bo[j] + a * ab[j] + A2 * m[j] * m[j] + e + nu * (ab[j] - 1);
+      c1[j] = hh[j] * (TT + s2 * qq[j]);
+      nr[j] = ne[j] = ow[j] + nu + N2 * zz[j] * zz[j];
+      ys[j] = kw[j];
+      y2[j] = kw[j] * kw[j];
+    }
+    if (K && in.r2bar > 0) {
+      D f_bar = 0;
+      for (int i = 0; i < G.nP; i++) f_bar += xexp(lw[i]) * G.phi[i];
+      const D tr2 = TT * in.r2bar, mis = a + f_bar;
+      const D w_sq = (mis * mis) / (mis * mis + in.r2bar * in.r2bar);
+      const D qm = std::clamp(in.r2bar, 1e-6, 0.5);
+      const D l1m = log(1 - qm), lqm = log(qm);
+      D sum_lm = 0;
+      for (int k = 0; k < p; k++) {
+        if (kind[k] == UNSEEN && !ing[k] && st[k] != OUTLIER) {
+          const D vi = 1 + ow[k] + nu + f_bar * TT;
+          const D vp = 1 + ow[k] + nu + TT;
+          const D lg = -0.5 * (log(vp / vi) + zz[k] * zz[k] * (1 / vp - 1 / vi));
+          const D t0 = l1m, t1 = lqm + lg, mx = std::max(t0, t1);
+          sum_lm += mx + log(exp(t0 - mx) + exp(t1 - mx));
+        }
+      }
+      for (int j = 0; j < p; j++)
+        if (kind[j] == UNSEEN) {
+          D lm_j = 0;
+          if (!ing[j] && st[j] != OUTLIER) {
+            const D vi = 1 + ow[j] + nu + f_bar * TT;
+            const D vp = 1 + ow[j] + nu + TT;
+            const D lg = -0.5 * (log(vp / vi) + zz[j] * zz[j] * (1 / vp - 1 / vi));
+            const D t0 = l1m, t1 = lqm + lg, mx = std::max(t0, t1);
+            lm_j = mx + log(exp(t0 - mx) + exp(t1 - mx));
+          }
+          const D ll_j = std::clamp(sum_lm - lm_j, -40.0, 40.0);
+          const D num = w_sq * exp(ll_j);
+          const D w_j = num / ((1.0 - w_sq) + num);
+          c0[j] = 1 + e + w_j * tr2;
+          c1[j] = (1 - w_j) * TT;
         }
     }
+    if (all) borrow();
+  }
+  void borrow() {
+    Par t = par();
+    if (!(t.nug > 0 || vary)) return;
+    D f = 0;
+    for (int i = 0; i < G.nP; i++) f += xexp(lw[i]) * G.phi[i];
+    t.phi = f;
+    if (nest) denoise_shared(t); else denoise(t);
+  }
+  bool usable(int j) const { return !(mute[j] || h[j] < 1e-3 || ing[j] || st[j] == OUTLIER); }
+  bool silent(int j) const { return mute[j] || (kind[j] == FILLED && st[j] == OUTLIER); }
+  bool judged(int j) const { return kind[j] == KNOWN || (kind[j] == FILLED && !mute[j]); } // may be an outlier
+  // bound: no log Bayes factor of j exceeds max(ub_j x (1 + stretch(i)), un_j) at level i. ub: "the reference is right", at the
+  // most probable level; un: "it is not"
+  void bound() {
+    top = 0;
+    if (K)
+      for (int i = 1; i < G.nP; i++)
+        if (lw[i] > lw[top]) top = i;
+    const D f = K ? G.phi[top] : 0, *v = pv.data();
+    const bool att = K > 0 && c.pu > 0;
+    const D *c0 = C0.data(), *c1 = C1.data(), *ne = Ne.data(), *y2 = Y2.data(), *m = mu.data(), *zz = z.data();
+    D *b = ub.data(), *u = un.data();
+    D R = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(max : R)
+#endif
+    for (int j = 0; j < p; j++) {
+      const D x0 = most(c0[j], 1e-6) + ne[j], x1 = most(c0[j] + f * c1[j], 1e-6) + ne[j], y = c1[j] / x0;
+      b[j] = 0.5 * y2[j] / x1;
+      R = y > R ? y : R;
+    }
+    if (att) {
+      const D *hh = h.data(), *ow = own.data();
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd
+#endif
+      for (int j = 0; j < p; j++) {
+        const D i = 1 / spread(zz[j], m[j], hh[j], ow[j]);
+        u[j] = unsure(zz[j] * i, m[j] * i, v[j] * i * i);
+      }
+    }
+    steep = R;
+    for (int j = 0; j < p; j++)
+      if (!usable(j))
+        b[j] = u[j] = silent(j) ? 0 : NONE;
+      else if (!att)
+        u[j] = NONE;
+    hi = 0;
+    for (int j = 0; j < p; j++) hi = most(hi, b[j]);
+    hu = 0;
+    if (att)
+      for (int j = 0; j < p; j++) hu = most(hu, u[j]);
+  }
+  D stretch(int i) const {
+    const D f = G.phi[top], g_ = G.phi[i];
+    return g_ < f ? (f - g_) * steep / (1 + g_ * steep) : 0;
+  }
+  // levels that can matter when every log value below `low` is negligible; returns the largest stretch among them
+  D levels_above(D low) {
+    lv.clear();
+    if (!K) {
+      lv.push_back(0);
+      return 0;
+    }
+    D x = 0;
+    for (int i = 0; i < G.nP; i++) {
+      const D y = stretch(i);
+      if (lw[i] + most(hi * (1 + y), hu) > low) {
+        lv.push_back(i);
+        x = most(x, y);
+      }
+    }
+    if (lv.empty()) lv.push_back(top);
+    return x;
+  }
+  // exact: log of the sum over the levels lv of weight x Bayes factor, for the variants J
+  void exact(const int* J, int n, bool share = false) {
+    D* x[14];
+    for (int a = 0; a < 14; a++) x[a] = &pack[(size_t)a * p];
+    const D *c0_ = C0.data(), *c1_ = C1.data(), *nr_ = Nr.data(), *ne_ = Ne.data(), *y2_ = Y2.data(), *ka_ = kap.data(),
+            *hw_ = hv.data(), *m_ = mu.data(), *z_ = z.data();
+    for (int i = 0; i < n; i++) {
+      const int j = J[i];
+      x[0][i] = c0_[j];
+      x[1][i] = c1_[j];
+      x[2][i] = nr_[j];
+      x[3][i] = ne_[j];
+      x[4][i] = y2_[j];
+      x[5][i] = ka_[j];
+      x[6][i] = hw_[j];
+      x[7][i] = m_[j];
+      x[8][i] = z_[j];
+      x[13][i] = pv[j];
+    }
+    const D *c0 = x[0], *c1 = x[1], *nr = x[2], *ne = x[3], *y2 = x[4], *ka = x[5], *hw = x[6], *m = x[7], *zz = x[8], *v = x[13];
+    D *lb = x[9], *l1_ = x[10], *M = Mx.data(), *S = Sx.data(), *at_ = Lv.data();
+    const bool att = K > 0 && c.pu > 0;
+    const D core = att ? 1 - c.pu : 1, lpu = att ? xlog(c.pu) : 0;
+    for (int j = 0; j < n; j++) {
+      M[j] = lb[j] = l1_[j] = NONE;
+      S[j] = 0;
+    }
+    if (att) {
+      D *hj = x[11], *ex = x[12];
+      for (int i = 0; i < n; i++) {
+        hj[i] = h[J[i]];
+        ex[i] = own[J[i]];
+      }
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd
+#endif
+      for (int j = 0; j < n; j++) {
+        const D i = 1 / spread(zz[j], m[j], hj[j], ex[j]), u = zz[j] - 0.5 * m[j], v1 = 1 + ex[j] + v[j] + m[j] * m[j] / 12;
+        lb[j] = lpu + attenuated(zz[j] * i, m[j] * i) + xlog(i);
+        l1_[j] = lpu - 0.5 * (u * u / v1 + xlog(v1));
+      }
+    }
+    for (int i : lv) {
+      const D W = K ? lw[i] : 0, f = K ? G.phi[i] : 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd
+#endif
+      for (int j = 0; j < n; j++) {
+        const D x_ = most(c0[j] + f * c1[j], 1e-6), sm = x_ + nr[j], t = x_ + ne[j], vj = most(v[j], y2[j]), V = vj * hw[j] * hw[j],
+                tV = t + V, d = 1 / (sm * t * tV), i0 = d * t * tV, y0 = -0.5 * ka[j] * ka[j] * i0,
+                y1 = y0 + 0.5 * y2[j] * V * d * sm, r0 = core * std::sqrt(i0), r1 = r0 * std::sqrt(v[j] * t * (d * sm * t) / vj);
+        const D b0 = y0 - lb[j], b1 = y1 - l1_[j], e0 = xexp(-std::fabs(b0)), e1 = xexp(-std::fabs(b1)),
+                den = b0 > 0 ? r0 + e0 : r0 * e0 + 1, num = b1 > 0 ? r1 + e1 : r1 * e1 + 1,
+                x1 = W + (b1 > 0 ? y1 : l1_[j]) - (b0 > 0 ? y0 : lb[j]), g_ = num / den;
+        const D up = x1 - M[j], k = xexp(-std::fabs(up));
+        S[j] = up > 0 ? S[j] * k + g_ : S[j] + g_ * k;
+        M[j] = up > 0 ? x1 : M[j];
+        at_[j] = up > 0 ? f : at_[j];
+      }
+    }
+    for (int j = 0; share && j < n; j++) {
+      const int i = J[j];
+      const D t = most(c0[j] + at_[j] * c1[j], 1e-6) + ne[j], sm = t - ne[j] + nr[j], vj = most(v[j], y2[j]), V = vj * hw[j] * hw[j];
+      An[i] = hw[j] * hw[j] / t;
+      Bn[i] = hw[j] * Ys[i] / t;
+      const D right = xlog(core) + 0.5 * xlog(v[j] * t / (vj * sm * (t + V))) - 0.5 * ka[j] * ka[j] / sm + 0.5 * y2[j] * V / (t * (t + V)),
+              o = l1_[j] - right;
+      Gn[i] = att ? 1 / (1 + xexp(o > 700 ? 700 : o < -700 ? -700 : o)) : 1;
+    }
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd
+#endif
+    for (int j = 0; j < n; j++) S[j] = M[j] + xlog(most(S[j], 1e-300));
+    for (int j = 0; j < n; j++) lbf[J[j]] = silent(J[j]) ? 0 : usable(J[j]) ? S[j] : NONE;
+  }
+  // give variant j another state; the log ratio of the likelihoods, new to old, averaged over the LD-error levels. lw, normalised
+  // for the state before, follows
+  D turn(int j, int to) {
+    if (st[j] == to) return 0;
+    Par t = par();
+    t.phi = 0;
+    const int nP = G.nP;
+    const D* f = G.phi;
+    D *P = tally.data(), *Q = P + nP, a = 0;
+    for (const D sign : {-1.0, 1.0}) {
+      if (sign > 0) set(j, to);
+      int n = 0;
+      auto flush = [&] {
+        for (int i = 0; i < nP; i++) {
+          lw[i] -= sign * 0.5 * (xlog(P[i]) + Q[i]);
+          P[i] = 1;
+          Q[i] = 0;
+        }
+      };
+      auto add = [&](int x) {
+        if (x == j ? !has[x] : on[x] == 0) return;
+        const D v0 = evar(x, t), l = el[x], e2 = ed[x] * ed[x];
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd
+#endif
+        for (int i = 0; i < nP; i++) {
+          const D v = v0 + f[i] * l;
+          P[i] *= v;
+          Q[i] += e2 / v;
+        }
+        if (++n % 32 == 0) flush(); // one logarithm per 32 variances
+      };
+      add(j);
+      around(j, add);
+      flush();
+      a += sign * state(j);
+    }
+    return a + norm();
+  }
+  // log Bayes factor of a signal at variant j, whose state may have changed since loads(); quick: from its own z-score alone,
+  // without what the neighbours say about its noise
+  D single(int j, bool quick) {
+    Ne[j] = Nr[j];
+    Ys[j] = kv[j];
+    Y2[j] = kv[j] * kv[j];
+    if (!quick) borrow();
+    all();
+    exact(&j, 1);
+    return lbf[j];
+  }
+  void all() {
+    lv.resize(K ? G.nP : 1);
+    for (int i = 0; i < (int)lv.size(); i++) lv[i] = i;
+  }
+
+  // the other variants whose innovation depends on the state of j: all that hang on j, or on the same outliers as j
+  template <class F> void around(int j, F f) const {
+    int top = j;
+    while (pa[top] >= 0 && st[pa[top]] == OUTLIER) top = pa[top];
+    below(top, j, f);
+  }
+  template <class F> void below(int n, int j, F f) const {
+    for (int i = cp[n]; i < cp[n + 1]; i++) {
+      const int x = ci[i];
+      if (x == j || st[x] == OUTLIER)
+        below(x, j, f);
+      else
+        f(x);
+    }
+  }
+  void set(int j, int to) {
+    if (to != st[j]) touch(j);
+    st[j] = to;
+    if (!kind[j]) z[j] = to == FLIP ? -z0[j] : z0[j];
+    kv[j] += z[j] - mu[j] - kap[j];
+    kap[j] = z[j] - mu[j];
+    edge(j);
+    around(j, [&](int x) { edge(x); });
+  }
+  D local(int j, int to, const Par& t) {
+    set(j, to);
+    D L = l1(j, t);
+    around(j, [&](int x) { L += on[x] != 0 ? l1(x, t) : 0; });
+    return L + state(j);
+  }
+  // log prior of the state of j; for an outlier with the density of its z-score
+  D state(int j) const { return st[j] == FLIP ? lflip : st[j] == OUTLIER ? odd[j] : 0; }
+  void misfit(const Par& t) {
+    for (int j = 0; j < p; j++) cq[j] = has[j] ? ed[j] * ed[j] / evar(j, t) : 0;
+    for (int j = 0; j < p; j++) t1[j] = cq[j];
+    for (int j = 0; j < p; j++)
+      if (on[j] != 0 && ek[j] >= 0) cq[ek[j]] += t1[j];
+    for (int j = 0; j < p; j++) cq[j] = 1.5 * xexp(cq[j] < 1400 ? 0.5 * cq[j] : 700) * (xexp(lflip) + xexp(odd[j]));
+  }
+  // Gibbs update of all variant states. The probability of leaving "clean" is at most e^(misfit/2)/p per alternative, so one
+  // uniform number settles most variants without looking further. Once a state changes, the bound of its neighbours no longer
+  // holds: they are looked at in full (redo)
+  void states(Rng& r) {
+    const Par t = par();
+    misfit(t);
+    std::fill(redo.begin(), redo.end(), 0);
+    for (int j = 0; j < p; j++) {
+      const D u = r.u();
+      if (ing[j] || !judged(j) || (st[j] == CLEAN && !redo[j] && u > cq[j])) continue;
+      const int now = st[j];
+      D l[3], m = NONE, n = 0;
+      for (int k = 0; k < c.states; k++) {
+        l[k] = k == FLIP && kind[j] ? NONE : local(j, k, t);
+        m = most(m, l[k]);
+      }
+      for (int k = 0; k < c.states; k++) n += xexp(l[k] - m);
+      int to = CLEAN;
+      D a = 0;
+      for (int k = c.states - 1; k > 0 && to == CLEAN; k--) {
+        a += xexp(l[k] - m) / n;
+        if (u < a) to = k;
+      }
+      set(j, to);
+      if (to == now || kind[j]) continue;
+      if (ek[j] >= 0) redo[ek[j]] = 1;
+      around(j, [&](int x) {
+        redo[x] = 1;
+        if (ek[x] >= 0) redo[ek[x]] = 1;
+      });
+    }
+  }
+  // All allele codings at once, given outliers, signals and levels. An innovation depends on the coding of a variant and of the
+  // one that predicts it, so the codings are drawn exactly, along the tree. One by one, a group of variants that is coded the
+  // wrong way round could not turn over
+  void codings(Rng& r) {
+    const Par t = par();
+    const D A2 = SQA * t.a * t.a + 0.5 * SQN * t.nug * t.nug;
+    // w: log weight of every pair (coding of j, coding of its predictor), hang: of everything that hangs on j, for its two
+    // codings
+    D *w = pairs.data(), *hang = w + (size_t)4 * p;
+    std::fill(hang, hang + (size_t)2 * p, 0.0);
+    for (int i = p - 1; i >= 0; i--) {
+      const int j = ord[i], k = ek[j];
+      if (on[j] == 0) continue;
+      for (int b = 0; b < (k < 0 ? 1 : 2); b++) {
+        const D x = k < 0 ? 0 : (b ? -z0[k] : z0[k]) - mu[k], e = mu[j] + eb[j] * x,
+                v = k < 0 ? evar(j, t)
+                          : eh[j] + ev[j] + t.phi * (eh[j] * (T + c.s2 * q[j]) + eu[j] * x * x) + (t.a + t.nug) * ea[j] +
+                                A2 * e * e + c.eps,
+                l = -0.5 * xlog(v), d0 = z0[j] - e, d1 = -z0[j] - e;
+        w[4 * j + b] = l - 0.5 * d0 * d0 / v + hang[2 * j];
+        w[4 * j + 2 + b] = l - 0.5 * d1 * d1 / v + hang[2 * j + 1] + lflip;
+        const D x0 = w[4 * j + b], x1 = w[4 * j + 2 + b];
+        if (k >= 0) hang[2 * k + b] += std::fabs(x0 - x1) > 37 ? most(x0, x1) : join(x0, x1);
+      }
+    }
+    bool any = false;
+    for (int i = 0; i < p; i++) {
+      const int j = ord[i], b = ek[j] < 0 ? 0 : st[ek[j]] == FLIP;
+      if (on[j] == 0) continue;
+      const D u = r.u();
+      const int to = xlog(u / (1 - u)) < w[4 * j + 2 + b] - w[4 * j + b] ? FLIP : CLEAN;
+      if (to == st[j]) continue;
+      any = true;
+      touch(j);
+      st[j] = to;
+      z[j] = to == FLIP ? -z0[j] : z0[j];
+      kv[j] += z[j] - mu[j] - kap[j];
+      kap[j] = z[j] - mu[j];
+    }
+    if (any) edges();
+  }
+  // new levels. The steps on signals integrate the LD-error level out, so it is drawn first, then shrinkage and noise given it
+  void levels(Rng& r, D* occupancy) {
+    weigh();
+    ip = cat(lw.data(), G.nP, r.u());
+    if (occupancy)
+      for (int i = 0; i < G.nP; i++) occupancy[i] += xexp(lw[i]);
+    D L[64];
+    along(par(), 0, G.a, G.nA, L);
+    for (int i = 0; i < G.nA; i++) L[i] += G.lap[i * G.nP + ip];
+    ia = cat(L, G.nA, r.u());
+    if (G.nN > 1) {
+      along(par(), 2, G.nug, G.nN, L);
+      for (int i = 0; i < G.nN; i++) L[i] += G.ln[i];
+      iu = cat(L, G.nN, r.u());
+    }
+  }
+};
+
+struct Out {
+  vector<int> sw, ptr, idx;
+  vector<float> val;
+};
+// a signal acts in a non-empty subset of the n data sets; every size of subset is equally likely, and so is every subset of one
+// size. x: log Bayes factor of the signal in each data set (NONE: impossible there)
+struct Subsets {
+  int n;
+  D ls[DM + 1];
+  Subsets(int n_) : n(n_) {
+    D b = 1;
+    ls[0] = 0;
+    for (int s = 1; s <= n; s++) {
+      b = b * (n - s + 1) / s;
+      ls[s] = -xlog(n * b);
+    }
+  }
+  static int size(unsigned m) {
+    int k = 0;
+    while (m) {
+      k += m & 1;
+      m >>= 1;
+    }
+    return k;
+  }
+  D prior(unsigned m) const { return ls[size(m)]; }
+  D mean(const D* x) const {
+    if (n == 1) return x[0];
+    D e[DM + 1];
+    e[0] = 0;
+    for (int i = 1; i <= n; i++) e[i] = NONE;
+    for (int d = 0; d < n; d++)
+      if (x[d] > NONE / 2)
+        for (int i = d + 1; i > 0; i--) e[i] = join(e[i], e[i - 1] + x[d]);
+    D y = NONE;
+    for (int i = 1; i <= n; i++) y = join(y, e[i] + ls[i]);
+    return y;
+  }
+  // F[d][i]: weight of i data sets among the first d
+  void head(const D* x, D F[DM + 1][DM + 1]) const {
+    for (int i = 0; i <= n; i++) F[0][i] = i ? NONE : 0;
+    for (int d = 0; d < n; d++)
+      for (int i = 0; i <= n; i++) F[d + 1][i] = i && x[d] > NONE / 2 ? join(F[d][i], F[d][i - 1] + x[d]) : F[d][i];
+  }
+  // posterior probability that the signal acts in each data set. B[i]: weight of i among the first d, all later data sets summed
+  // over
+  void act(const D* x, D* a) const {
+    if (n == 1) {
+      a[0] = 1;
+      return;
+    }
+    D F[DM + 1][DM + 1], B[DM + 1], N[DM + 1], all = NONE;
+    head(x, F);
+    for (int i = 0; i <= n; i++) B[i] = ls[i];
+    for (int i = 1; i <= n; i++) all = join(all, F[n][i] + ls[i]);
+    for (int d = n - 1; d >= 0; d--) {
+      const bool ok = x[d] > NONE / 2;
+      D y = NONE;
+      if (ok)
+        for (int i = 0; i <= d; i++) y = join(y, F[d][i] + x[d] + B[i + 1]);
+      a[d] = xexp(y - all);
+      for (int i = 0; i <= n; i++) {
+        N[i] = i ? B[i] : NONE;
+        if (ok && i < n) N[i] = join(N[i], B[i + 1] + x[d]);
+      }
+      for (int i = 0; i <= n; i++) B[i] = N[i];
+    }
+  }
+  unsigned draw(const D* x, Rng& r) const {
+    if (n == 1) return 1;
+    D F[DM + 1][DM + 1], l[DM];
+    head(x, F);
+    for (int i = 1; i <= n; i++) l[i - 1] = F[n][i] + ls[i];
+    int k = cat(l, n, r.u()) + 1;
+    unsigned m = 0;
+    for (int d = n - 1; d >= 0 && k; d--)
+      if (x[d] > NONE / 2 && xlog(r.u()) < F[d][k - 1] + x[d] - F[d + 1][k]) {
+        m |= 1u << d;
+        k--;
+      }
+    return m;
+  }
+};
+static constexpr unsigned ONE = 1u << 31; // mark of a signal that has one effect in all data sets in which it can act
+// n data sets say exp(B lam - A lam^2 / 2) about the effect lam of a signal, whose prior variance is v0 in each (widened to v if the
+// effect is larger). Log ratio of the evidence for one effect per allele, up to relative differences of 0, .1, .2, .42 or 1 between the
+// data sets (correlation rho), and for effects that have nothing to do with each other. Effects are measured in units of what each data
+// set knows, v0 / scale
+static D agree(int n, const D* A, const D* B, const D* v0, const D* v, D scale) {
+  static const D rho[5] = {1, 0.99, 0.96, 0.85, 0.5};
+  D a[DM], b[DM], own = 0, sa = 0, sb = 0, L[5], M = NONE, s = 0;
+  for (int d = 0; d < n; d++) {
+    const D k = v0[d] / scale;
+    own += 0.5 * (xlog(v0[d] / v[d]) - xlog(1 + v[d] * A[d]) + v[d] * B[d] * B[d] / (1 + v[d] * A[d]));
+    sa += a[d] = A[d] * k;
+    sb += b[d] = B[d] * std::sqrt(k);
+  }
+  const D e = sa > 1e-12 ? sb / sa : 0, w = most(scale, e * e);
+  for (int i = 0; i < 5; i++) {
+    const D tau = (1 - rho[i]) * w;
+    D l = 0.5 * xlog(scale / w), pa = 0, pb = 0;
+    for (int d = 0; d < n; d++) {
+      const D u = 1 + tau * a[d];
+      l += 0.5 * (tau * b[d] * b[d] / u - xlog(u));
+      pa += a[d] / u;
+      pb += b[d] / u;
+    }
+    const D u = 1 + rho[i] * w * pa;
+    L[i] = l + 0.5 * (rho[i] * w * pb * pb / u - xlog(u));
+    M = most(M, L[i]);
+  }
+  for (int i = 0; i < 5; i++) s += xexp(L[i] - M) / 5;
+  return M + xlog(s) - own;
 }
-
-
-static void csr_local_lanczos_impl(
-    const double* data,
-    const int32_t* indices,
-    const int32_t* indptr,
-    int32_t n,
-    const int32_t* subset_idx,
-    int32_t k_sub,
-    int32_t max_m,
-    double s_probe,
-    double tol_res,
-    double* out_th,
-    double* out_w,
-    int32_t* out_k,
-    int32_t n_threads
-) {
-    if (n <= 0 || k_sub <= 0 || max_m <= 0) {
-        return;
+// state of the causal set at one sweep, kept for the comparison with a polygenic background; H: entropy of every location
+struct Snap {
+  int K = 0;
+  int g[KM] = {0};
+  unsigned m[KM] = {0};
+  D H[KM] = {0};
+};
+// sampler over causal sets. A signal acts in a non-empty subset of the data sets, every size of subset being equally likely; with
+// one data set this is the plain model
+struct Chain {
+  vector<Snap> snaps;
+  const int p, nD, Kmax;
+  const Model c;
+  const D lp;
+  const D* lpw;
+  Rng r;
+  vector<Data*> t;
+  int K = 0, g[KM + 1];
+  unsigned gm[KM + 1];
+  D more[KM + 1]; // log expected number of further signals when there are k
+  const Subsets parts;
+  D xs[DM];
+  vector<D> bf, lo, one; // one: probability that a signal has one effect in all data sets
+  vector<unsigned> all;  // in which it then acts
+  vector<char> at;
+  vector<int> near;
+  struct Seen {
+    vector<D> bf, lo, one;
+    vector<unsigned> all;
+    vector<int> near;
+    vector<vector<D>> lbf;
+  } aside;
+  // sums over recorded sweeps
+  Out* out = nullptr;
+  D *pip = nullptr, *own = nullptr, *Kh = nullptr, *info = nullptr, *sf = nullptr, *hp = nullptr, *beta_sum = nullptr, *elbo_sum = nullptr;
+  Chain(const Input* in, const Grids* gr, int nD_, const Model& m, const D* lpw_, D rate, int Kmax_, uint64_t seed)
+      : p(in[0].R->p), nD(nD_), Kmax(std::min(Kmax_, KM - 1)), c(m), lp(xlog((D)p)), lpw(lpw_), r(seed), parts(nD_), bf(p), lo(p),
+        one(p), all(p), at(p, 0) {
+    for (int d = 0; d < nD; d++) t.push_back(new Data(in[d], gr[d], m));
+    aside = Seen{vector<D>(p), vector<D>(p), vector<D>(p), vector<unsigned>(p), {}, vector<vector<D>>(nD, vector<D>(p))};
+    // a known rate, or the rate learned from k signals if the expected number is anywhere between 0 and 1: E[rate | k] =
+    // (k+1) b/a, where a and b are the sums of k!/i! over i > k and i > k + 1
+    for (int k = 0; k <= KM; k++) {
+      D a = 0, b = 0, f = 1;
+      for (int i = k + 1; i < k + 40; i++) {
+        f /= i;
+        a += f;
+        if (i > k + 1) b += f;
+      }
+      more[k] = xlog(rate > 0 ? rate : (k + 1) * b / a);
     }
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-    #pragma omp parallel num_threads(nt) if(nt > 1 && k_sub >= 16)
-#else
-    (void)n_threads;
+  }
+  ~Chain() {
+    for (Data* x : t) delete x;
+  }
+  // A signal acts in all data sets in which it can with one effect (ONE), or in any subset with effects that have nothing to do with each
+  // other. The share of the first form is unknown, and learned from the n other signals of the region, of which `ones` have it:
+  // (1 + ones) / (2 + n). lone, lany: log prior of the two forms for the next signal
+  D lone = 0, lany = 0;
+  void share(int ones, int n) {
+    lone = nD > 1 ? xlog((1.0 + ones) / (2 + n)) : NONE;
+    lany = nD > 1 ? xlog((1.0 + n - ones) / (2 + n)) : 0;
+  }
+  void share() { // given the signals in place
+    int n = 0, ones = 0;
+    for (int k = 0; k < K; k++)
+      if (at[g[k]]) {
+        n++;
+        ones += gm[k] >> 31;
+      }
+    share(ones, n);
+  }
+  // log prior of the data sets m in which the next signal acts, both forms together. C: log ratio of the evidence for one effect and for
+  // independent ones
+  D sub(unsigned m, D C = 0) const {
+    const D a = parts.prior(m & ~ONE) + lany;
+    return m & ONE ? join(a, C + lone) : a;
+  }
+  // log Bayes factor of a signal at j that acts with one effect in all data sets in which it can (mask): the independent evidence of the
+  // data sets, corrected by the ratio of the two integrals over the effects as far as the reference is right about the variant
+  D shared(int j, unsigned* mask) {
+    const D* x = logs(j);
+    D y = 0, sure = 1, A[DM], B[DM], v0[DM], v[DM];
+    int n = 0;
+    *mask = 0;
+    for (int d = 0; d < nD; d++) {
+      if (x[d] <= NONE / 2) continue;
+      *mask |= 1u << d;
+      y += x[d];
+      const Data& q = *t[d];
+      if (q.silent(j)) continue;
+      A[n] = q.An[j];
+      B[n] = q.Bn[j];
+      v0[n] = q.pv[j];
+      v[n++] = most(q.pv[j], q.Y2[j]);
+      sure *= q.Gn[j];
+    }
+    if (!*mask) return NONE;
+    if (n < 2) return y;
+    const D C = agree(n, A, B, v0, v, c.v);
+    return y + (C > 0 ? C + xlog(sure + (1 - sure) * xexp(-C)) : xlog(most(1 - sure + sure * xexp(C), 1e-300)));
+  }
+  D both(int j) {
+    const D a = parts.mean(logs(j)) + lany;
+    if (nD == 1) return a;
+    const D b = shared(j, &all[j]) + lone, y = join(a, b);
+    one[j] = y > NONE / 2 ? xexp(b - y) : 0;
+    return y;
+  }
+  const D* logs(int j) {
+    for (int d = 0; d < nD; d++) xs[d] = t[d]->lbf[j];
+    return xs;
+  }
+  bool coin(D a) {
+    const D u = r.u();
+    return xlog(u / (1 - u)) < a;
+  }
+  bool given(int d, int skip) {
+    int q[KM + 1], m = 0;
+    for (int k = 0; k < K; k++)
+      if (k != skip && (gm[k] >> d & 1) && !t[d]->silent(g[k])) q[m++] = g[k];
+    if (!t[d]->cond(q, m)) return false;
+    t[d]->edges();
+    return true;
+  }
+  // log mean Bayes factor of one more signal over all data sets, and its location posterior bf. Only the variants (`near`) and
+  // LD-error levels are evaluated whose share cannot be ruled out by a bound; what is left out is below 1e-7 of the total. The
+  // whole evaluation is skipped if the mean cannot exceed `enough`
+  D look(int must = -1, D enough = NONE) {
+    share();
+    for (Data* x : t) {
+      x->loads();
+      x->bound();
+    }
+    D* o = lo.data();
+    int b = -1;
+    D m = NONE;
+    for (int j = 0; j < p; j++) {
+      if (at[j]) continue;
+      D y = lpw ? lpw[j] : 0, n = 0;
+      for (Data* x : t)
+        if (x->ub[j] > NONE / 2) {
+          y += x->ub[j];
+          n++;
+        }
+      if (n > 0 && y > m) {
+        m = y;
+        b = j;
+      }
+    }
+    std::fill(bf.begin(), bf.end(), 0.0);
+    near.clear();
+    if (b < 0) {
+      std::fill(one.begin(), one.end(), 0.0);
+      std::fill(all.begin(), all.end(), 0u);
+      for (int j = 0; j < p; j++) {
+        bf[j] = 1.0 / p;
+        near.push_back(j);
+      }
+      return NONE;
+    }
+    near.push_back(b);
+    for (Data* x : t) {
+      x->all();
+      x->exact(&b, 1, nD > 1);
+    }
+    const D low = pool() - 16; // the most promising variant sets the scale
+    D rest = 0;
+    for (Data* x : t) rest += most(x->hi, x->hu);
+    for (int j = 0; j < p; j++) o[j] = at[j] ? NONE : lpw ? lpw[j] : 0;
+    for (Data* x : t) {
+      const D y = 1 + x->levels_above(low - (rest - most(x->hi, x->hu)));
+      const D *u = x->ub.data(), *w = x->un.data();
+      if (nD == 1)
+        for (int j = 0; j < p; j++) o[j] += most(u[j] * y, w[j]);
+      else
+        for (int j = 0; j < p; j++) o[j] += most(most(u[j] * y, w[j]), 0);
+    }
+    if (enough > NONE) {
+      D G = NONE, y = 0;
+      for (int j = 0; j < p; j++) G = most(G, o[j]);
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : y)
 #endif
-    {
-        struct NodeState {
-            double v_cur;
-            double v_prev;
-            double w;
-            int32_t stamp;
+      for (int j = 0; j < p; j++) y += xexp(o[j] - G);
+      if (G + xlog(y) - lp < enough) return NONE;
+    }
+    bf[b] = 0;
+    near.clear();
+    for (int j = 0; j < p; j++)
+      if (o[j] > low || j == must || j == b) near.push_back(j);
+    for (Data* x : t) {
+      x->exact(near.data(), (int)near.size(), nD > 1);
+      if (x->nest && !near.empty()) {
+        vector<int> ref_c, low_n, full_n;
+        for (int jc : near) {
+          if (x->lbf[jc] <= NONE / 2) continue;
+          if (x->own[jc] > 0) low_n.push_back(jc);
+          else full_n.push_back(jc);
+        }
+        if (!low_n.empty()) {
+          auto cmp_l = [&](int a, int b_) { return x->lbf[a] > x->lbf[b_]; };
+          if (low_n.size() > 4) { std::partial_sort(low_n.begin(), low_n.begin() + 4, low_n.end(), cmp_l); low_n.resize(4); }
+          if (full_n.size() > 4) { std::partial_sort(full_n.begin(), full_n.begin() + 4, full_n.end(), cmp_l); full_n.resize(4); }
+          ref_c = low_n;
+          ref_c.insert(ref_c.end(), full_n.begin(), full_n.end());
+        }
+        auto data_lml = [&](Data& dx) -> D {
+          D ll = dx.weigh();
+          if (dx.K > 0) {
+            D A[KM * KM], u[KM], q_, l_;
+            for (int a = 0; a < dx.K; a++) {
+              u[a] = dx.z[dx.g[a]];
+              for (int b_ = 0; b_ < dx.K; b_++) {
+                A[a * dx.K + b_] = dx.rg[a][dx.g[b_]] * (1 + std::min(dx.own[dx.g[a]], dx.own[dx.g[b_]]))
+                                   + (a == b_ ? dx.G.nug[dx.iu] : 0);
+                for (int c_ = 0; c_ < dx.K; c_++)
+                  A[a * dx.K + b_] += dx.rg[a][dx.g[c_]] * most(dx.pv[dx.g[c_]], dx.w[c_] * dx.w[c_]) * dx.rg[b_][dx.g[c_]];
+              }
+            }
+            if (!normal(dx.K, A, u, q_, l_)) return NONE;
+            ll -= 0.5 * (q_ + l_);
+          }
+          return ll;
         };
-        std::vector<NodeState> nodes(static_cast<std::size_t>(n), NodeState{0.0, 0.0, 0.0, 0});
-        std::vector<int32_t> active;
-        std::vector<int32_t> next_active;
-        active.reserve(512);
-        next_active.reserve(128);
-        std::vector<double> alphas(static_cast<std::size_t>(max_m), 0.0);
-        std::vector<double> betas(static_cast<std::size_t>(max_m), 0.0);
-        std::vector<double> z_row(static_cast<std::size_t>(max_m), 0.0);
-        int32_t cur_stamp = 0;
-
-#ifdef _OPENMP
-        #pragma omp for schedule(static)
-#endif
-        for (int32_t out_i = 0; out_i < k_sub; ++out_i) {
-            const int32_t j = subset_idx ? subset_idx[out_i] : out_i;
-            if (cur_stamp >= 2000000000) {
-                for (auto& ns : nodes) ns.stamp = 0;
-                cur_stamp = 0;
-            }
-            ++cur_stamp;
-            active.clear();
-            next_active.clear();
-
-            nodes[static_cast<std::size_t>(j)] = NodeState{1.0, 0.0, 0.0, cur_stamp};
-            active.push_back(j);
-
-            double b_prev = 0.0;
-            int32_t k_eff = 0;
-            for (int32_t k = 0; k < max_m; ++k) {
-                const std::size_t n_act = active.size();
-                if (k == 0) {
-                    for (std::size_t ai = 0; ai < n_act; ++ai) {
-                        nodes[static_cast<std::size_t>(active[ai])].w = 0.0;
-                    }
-                } else {
-                    for (std::size_t ai = 0; ai < n_act; ++ai) {
-                        NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
-                        ns.w = -b_prev * ns.v_prev;
-                    }
-                }
-
-                for (std::size_t ai = 0; ai < n_act; ++ai) {
-                    const int32_t idx = active[ai];
-                    const double vc = nodes[static_cast<std::size_t>(idx)].v_cur;
-                    const int32_t p0 = indptr[idx];
-                    const int32_t p1 = indptr[idx + 1];
-                    for (int32_t p = p0; p < p1; ++p) {
-                        const int32_t col = indices[p];
-                        NodeState& nc = nodes[static_cast<std::size_t>(col)];
-                        if (nc.stamp != cur_stamp) {
-                            nc.stamp = cur_stamp;
-                            nc.v_cur = 0.0;
-                            nc.v_prev = 0.0;
-                            nc.w = data[p] * vc;
-                            next_active.push_back(col);
-                        } else {
-                            nc.w += data[p] * vc;
-                        }
-                    }
-                }
-                if (!next_active.empty()) {
-                    active.insert(active.end(), next_active.begin(), next_active.end());
-                    next_active.clear();
-                }
-
-                double a_val = 0.0;
-                for (std::size_t ai = 0; ai < n_act; ++ai) {
-                    const NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
-                    a_val += ns.v_cur * ns.w;
-                }
-                alphas[static_cast<std::size_t>(k)] = a_val;
-                k_eff = k + 1;
-
-                const std::size_t n_act2 = active.size();
-                double b2 = 0.0;
-                for (std::size_t ai = 0; ai < n_act2; ++ai) {
-                    NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
-                    const double wi = ns.w - a_val * ns.v_cur;
-                    ns.w = wi;
-                    b2 += wi * wi;
-                }
-                const double b_val = std::sqrt(b2);
-                if (k == max_m - 1 || b_val <= 1e-13) {
-                    betas[static_cast<std::size_t>(k)] = 0.0;
-                    break;
-                }
-                betas[static_cast<std::size_t>(k)] = b_val;
-
-                if (tol_res > 0.0 && k >= 5) {
-                    const double s_eff = (s_probe > 0.0) ? s_probe : 0.05;
-                    double c_sc = alphas[0] + s_eff;
-                    if (c_sc > 1e-12) {
-                        double prod_sc = 1.0;
-                        double q_sc = 1.0 / c_sc;
-                        double d_last = q_sc;
-                        bool ok_sc = true;
-                        for (int32_t ii = 1; ii < k_eff; ++ii) {
-                            const double b_im1 = betas[static_cast<std::size_t>(ii - 1)];
-                            const double ratio_sc = b_im1 / c_sc;
-                            prod_sc *= ratio_sc * ratio_sc;
-                            c_sc = (alphas[static_cast<std::size_t>(ii)] + s_eff) - b_im1 * ratio_sc;
-                            if (!(c_sc > 1e-12) || !std::isfinite(prod_sc)) {
-                                ok_sc = false;
-                                break;
-                            }
-                            d_last = prod_sc / c_sc;
-                            q_sc += d_last;
-                        }
-                        if (ok_sc) {
-                            const double a_cur = std::max(1e-12, 1.0 - s_eff + s_eff * s_eff * q_sc);
-                            if ((s_eff * s_eff * std::abs(d_last)) <= tol_res * a_cur) {
-                                betas[static_cast<std::size_t>(k)] = 0.0;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                const double inv_b = 1.0 / b_val;
-                for (std::size_t ai = 0; ai < n_act2; ++ai) {
-                    NodeState& ns = nodes[static_cast<std::size_t>(active[ai])];
-                    ns.v_prev = ns.v_cur;
-                    ns.v_cur = ns.w * inv_b;
-                }
-                b_prev = b_val;
-            }
-
-            tql_first_row(k_eff, alphas.data(), betas.data(), z_row.data());
-            const std::size_t base = static_cast<std::size_t>(out_i) * static_cast<std::size_t>(max_m);
-            for (int32_t r = 0; r < k_eff; ++r) {
-                out_th[base + static_cast<std::size_t>(r)] = alphas[static_cast<std::size_t>(r)];
-                out_w[base + static_cast<std::size_t>(r)] = z_row[static_cast<std::size_t>(r)];
-            }
-            for (int32_t r = k_eff; r < max_m; ++r) {
-                out_th[base + static_cast<std::size_t>(r)] = 0.0;
-                out_w[base + static_cast<std::size_t>(r)] = 0.0;
-            }
-            out_k[out_i] = k_eff;
-        }
-    }
-}
-
-void apsidal_csr_local_lanczos_f64(
-    const double* data,
-    const int32_t* indices,
-    const int32_t* indptr,
-    int32_t n,
-    int32_t max_m,
-    double s_probe,
-    double tol_res,
-    double* out_th,
-    double* out_w,
-    int32_t* out_k,
-    int32_t n_threads
-) {
-    csr_local_lanczos_impl(
-        data, indices, indptr, n, nullptr, n, max_m, s_probe, tol_res,
-        out_th, out_w, out_k, n_threads
-    );
-}
-
-void apsidal_csr_local_lanczos_subset_f64(
-    const double* data,
-    const int32_t* indices,
-    const int32_t* indptr,
-    int32_t n,
-    const int32_t* subset_idx,
-    int32_t k_sub,
-    int32_t max_m,
-    double s_probe,
-    double tol_res,
-    double* out_th,
-    double* out_w,
-    int32_t* out_k,
-    int32_t n_threads
-) {
-    csr_local_lanczos_impl(
-        data, indices, indptr, n, subset_idx, k_sub, max_m, s_probe, tol_res,
-        out_th, out_w, out_k, n_threads
-    );
-}
-
-int32_t apsidal_csr_lanczos_f64(
-    const double* data,
-    const int32_t* indices,
-    const int32_t* indptr,
-    int32_t n,
-    const double* v0,
-    int32_t max_M,
-    double* out_V,
-    double* out_alphas,
-    double* out_betas,
-    double* out_norm,
-    int32_t n_threads
-) {
-    if (n <= 0 || max_M <= 0) {
-        *out_norm = 0.0;
-        return 0;
-    }
-    constexpr int32_t CHUNK = 4096;
-    const int32_t n_chunks = (n + CHUNK - 1) / CHUNK;
-    std::vector<double> chunk_sums(static_cast<std::size_t>(n_chunks), 0.0);
-    std::vector<double> w(static_cast<std::size_t>(n), 0.0);
-#ifdef _OPENMP
-    const int nt = (n_threads > 0) ? static_cast<int>(n_threads) : 1;
-#else
-    (void)n_threads;
-#endif
-
-    // Deterministic fixed-chunk norm of v0
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_chunks >= 2)
-#endif
-    for (int32_t c = 0; c < n_chunks; ++c) {
-        const int32_t i0 = c * CHUNK;
-        const int32_t i1 = std::min(n, i0 + CHUNK);
-        double acc = 0.0;
-        for (int32_t i = i0; i < i1; ++i) {
-            acc += v0[i] * v0[i];
-        }
-        chunk_sums[static_cast<std::size_t>(c)] = acc;
-    }
-    double nrm2 = 0.0;
-    for (int32_t c = 0; c < n_chunks; ++c) {
-        nrm2 += chunk_sums[static_cast<std::size_t>(c)];
-    }
-    const double nrm = std::sqrt(nrm2);
-    *out_norm = nrm;
-    if (nrm <= 1e-30) {
-        return 0;
-    }
-    const double inv_nrm = 1.0 / nrm;
-    for (int32_t i = 0; i < n; ++i) {
-        out_V[i] = v0[i] * inv_nrm;
-    }
-
-    double b_prev = 0.0;
-    int32_t k_eff = 0;
-    for (int32_t k = 0; k < max_M; ++k) {
-        const double* u_cur = out_V + static_cast<std::size_t>(k) * static_cast<std::size_t>(n);
-        const double* u_prev = (k > 0) ? (out_V + static_cast<std::size_t>(k - 1) * static_cast<std::size_t>(n)) : nullptr;
-
-        // Row-parallel SpMV + deterministic chunk dot(u_cur, w)
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_chunks >= 2)
-#endif
-        for (int32_t c = 0; c < n_chunks; ++c) {
-            const int32_t i0 = c * CHUNK;
-            const int32_t i1 = std::min(n, i0 + CHUNK);
-            double acc = 0.0;
-            for (int32_t i = i0; i < i1; ++i) {
-                const int32_t p0 = indptr[i];
-                const int32_t p1 = indptr[i + 1];
-                double sum = (u_prev != nullptr) ? (-b_prev * u_prev[i]) : 0.0;
-                for (int32_t p = p0; p < p1; ++p) {
-                    sum += data[p] * u_cur[indices[p]];
-                }
-                w[static_cast<std::size_t>(i)] = sum;
-                acc += u_cur[i] * sum;
-            }
-            chunk_sums[static_cast<std::size_t>(c)] = acc;
-        }
-        double a_val = 0.0;
-        for (int32_t c = 0; c < n_chunks; ++c) {
-            a_val += chunk_sums[static_cast<std::size_t>(c)];
-        }
-        out_alphas[k] = a_val;
-        k_eff = k + 1;
-
-        if (k == max_M - 1) {
-            break;
-        }
-
-        // Subtract a_val * u_cur and compute deterministic chunk norm(w)
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n_chunks >= 2)
-#endif
-        for (int32_t c = 0; c < n_chunks; ++c) {
-            const int32_t i0 = c * CHUNK;
-            const int32_t i1 = std::min(n, i0 + CHUNK);
-            double acc = 0.0;
-            for (int32_t i = i0; i < i1; ++i) {
-                const double wi = w[static_cast<std::size_t>(i)] - a_val * u_cur[i];
-                w[static_cast<std::size_t>(i)] = wi;
-                acc += wi * wi;
-            }
-            chunk_sums[static_cast<std::size_t>(c)] = acc;
-        }
-        double b2 = 0.0;
-        for (int32_t c = 0; c < n_chunks; ++c) {
-            b2 += chunk_sums[static_cast<std::size_t>(c)];
-        }
-        const double b_val = std::sqrt(b2);
-        if (b_val <= 1e-13) {
-            break;
-        }
-        out_betas[k] = b_val;
-        const double inv_b = 1.0 / b_val;
-        double* u_next = out_V + static_cast<std::size_t>(k + 1) * static_cast<std::size_t>(n);
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1 && n >= 4096)
-#endif
-        for (int32_t i = 0; i < n; ++i) {
-            u_next[i] = w[static_cast<std::size_t>(i)] * inv_b;
-        }
-        b_prev = b_val;
-    }
-    return k_eff;
-}
-
-
-// ---------------------------------------------------------------------------
-// Exact Matrix-Free 2-Effect Conditional-Gaussian Pair Kernel (M3)
-// ---------------------------------------------------------------------------
-
-static inline void apsidal_pair_eval_ordered(
-    int32_t s,
-    int32_t w,
-    double xs,
-    double xw,
-    double r,
-    double kap_corr,
-    double kap_iso,
-    double kap0,
-    double phi,
-    double block_scale,
-    const double* l_score,
-    int32_t p,
-    double Vs,
-    double Vw,
-    double lp_sum,
-    double* out_E,
-    double* out_ks,
-    double* out_P,
-    double* out_h
-) {
-    const double ks = kap0 + Vs;
-    const double r2 = r * r;
-    const double c = (1.0 - r2 > 0.0) ? (1.0 - r2) : 0.0;
-    const double y = xw - r * xs;
-    const double bs = (Vs / ks) * xs;
-    double phi_eff = phi;
-    if (phi > 0.0 && block_scale > 0.0 && l_score != nullptr) {
-        const double ls = l_score[s];
-        const double lw = l_score[w];
-        double l_pair = (ls > lw) ? ls : lw;
-        if (l_pair < 1.0) l_pair = 1.0;
-        const double ratio = static_cast<double>(p) / l_pair - 1.0;
-        if (ratio > 0.0) {
-            phi_eff = phi * (1.0 + block_scale * r2 * ratio);
-        }
-    }
-    double D = kap_corr * c + kap_iso * (1.0 + r2) + phi_eff * (bs * bs);
-    if (D < 1e-10) D = 1e-10;
-    const double P = (1.0 / Vw) + (r2 / ks) + (c * c) / D;
-    const double h = (r * xs) / ks + (c * y) / D;
-    const double E = 0.5 * (xs * xs) * Vs / (kap0 * ks)
-                   - 0.5 * std::log(ks / kap0)
-                   - 0.5 * std::log(Vw * P)
-                   + 0.5 * (h * h) / P
-                   + lp_sum;
-    *out_E = E;
-    *out_ks = ks;
-    *out_P = P;
-    *out_h = h;
-}
-
-static inline void apsidal_pair_accum_one(
-    double weight,
-    int32_t s,
-    int32_t w,
-    double xs,
-    double kap0,
-    double ks,
-    double P,
-    double h,
-    double r,
-    double Vs,
-    const double* sl,
-    const double* sm,
-    bool is_tie,
-    int32_t p,
-    double* out_6p
-) {
-    const double g = Vs / ks;
-    const double mw = h / P;
-    const double u = xs - r * mw;
-    const double ms = g * u;
-    const double es = g * kap0 + g * g * (u * u + (r * r) / P);
-    const double ew = mw * mw + 1.0 / P;
-
-    double o = 1.0;
-    if (sl != nullptr && sm != nullptr) {
-        const double a = sl[s] + sm[w];
-        const double b = sl[w] + sm[s];
-        const double diff = a - b;
-        const double sc = std::max(1e-9, std::abs(a) + std::abs(b));
-        if (std::abs(diff) <= 1e-11 * sc) {
-            o = 0.5;
-        } else {
-            const double z_o = 200.0 * diff / sc;
-            if (z_o > 40.0) o = 1.0;
-            else if (z_o < -40.0) o = 0.0;
-            else o = 1.0 / (1.0 + std::exp(-z_o));
-        }
-    } else if (is_tie) {
-        o = 0.5;
-    }
-
-    const std::size_t sp = static_cast<std::size_t>(p);
-    double* o00 = out_6p;
-    double* o01 = out_6p + sp;
-    double* o02 = out_6p + 2 * sp;
-    double* o10 = out_6p + 3 * sp;
-    double* o11 = out_6p + 4 * sp;
-    double* o12 = out_6p + 5 * sp;
-
-    if (o > 0.0) {
-        const double t = weight * o;
-        o00[s] += t;
-        o01[s] += t * ms;
-        o02[s] += t * es;
-        o10[w] += t;
-        o11[w] += t * mw;
-        o12[w] += t * ew;
-    }
-    if (o < 1.0) {
-        const double t = weight * (1.0 - o);
-        o00[w] += t;
-        o01[w] += t * mw;
-        o02[w] += t * ew;
-        o10[s] += t;
-        o11[s] += t * ms;
-        o12[s] += t * es;
-    }
-}
-
-void apsidal_pair_csr_f64(
-    const double* x,
-    int32_t p,
-    double kap_corr,
-    double kap_iso,
-    double phi,
-    double block_scale,
-    const double* l_score,
-    const int64_t* ptr,
-    const int32_t* idx,
-    const double* val,
-    double Vs,
-    double Vw,
-    const double* lp,
-    const double* sl,
-    const double* sm,
-    double best_in,
-    double cut,
-    int32_t mode,
-    double* out_6p,
-    double* out_best,
-    double* out_tot,
-    int32_t* out_top_sw,
-    double* out_top_m,
-    double* out_top_E,
-    int64_t* out_npairs
-) {
-    const double kap0 = std::max(1e-10, kap_corr + kap_iso);
-    double best = best_in;
-    double tot = 0.0;
-    int32_t top_s = out_top_sw[0];
-    int32_t top_w = out_top_sw[1];
-    double top_ms = out_top_m[0];
-    double top_mw = out_top_m[1];
-    double top_E = *out_top_E;
-    int64_t npairs = 0;
-
-    for (int32_t i = 0; i < p; ++i) {
-        if (!std::isfinite(lp[i])) continue;
-        const double xi = x[i];
-        const double xi2 = xi * xi;
-        const int64_t p0 = ptr[i];
-        const int64_t p1 = ptr[i + 1];
-        for (int64_t t = p0; t < p1; ++t) {
-            const int32_t j = idx[t];
-            if (j <= i || !std::isfinite(lp[j])) continue;
-            const double xj = x[j];
-            const double xj2 = xj * xj;
-            const double r = val[t];
-            const double lp_sum = lp[i] + lp[j];
-            const double mx2 = std::max(1.0, std::max(xi2, xj2));
-            const bool is_tie = (std::abs(xi2 - xj2) <= 1e-12 * mx2);
-            npairs += 1;
-
-            if (is_tie) {
-                double E1, ks1, P1, h1, E2, ks2, P2, h2;
-                apsidal_pair_eval_ordered(i, j, xi, xj, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E1, &ks1, &P1, &h1);
-                apsidal_pair_eval_ordered(j, i, xj, xi, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E2, &ks2, &P2, &h2);
-                const double Em = std::max(E1, E2);
-                if (mode == 0) {
-                    if (Em > best) best = Em;
-                } else {
-                    if (E1 >= best_in - cut) {
-                        const double q1 = 0.5 * std::exp(E1 - best_in);
-                        tot += q1;
-                        apsidal_pair_accum_one(q1, i, j, xi, kap0, ks1, P1, h1, r, Vs, sl, sm, true, p, out_6p);
-                    }
-                    if (E2 >= best_in - cut) {
-                        const double q2 = 0.5 * std::exp(E2 - best_in);
-                        tot += q2;
-                        apsidal_pair_accum_one(q2, j, i, xj, kap0, ks2, P2, h2, r, Vs, sl, sm, true, p, out_6p);
-                    }
-                }
-                if (Em > top_E) {
-                    top_E = Em;
-                    if (E1 >= E2) {
-                        top_s = i; top_w = j;
-                        const double mw_ = h1 / P1;
-                        top_mw = mw_; top_ms = (Vs / ks1) * (xi - r * mw_);
-                    } else {
-                        top_s = j; top_w = i;
-                        const double mw_ = h2 / P2;
-                        top_mw = mw_; top_ms = (Vs / ks2) * (xj - r * mw_);
-                    }
-                }
+        const int K0 = x->K;
+        int g0[KM + 1];
+        std::copy(x->g, x->g + K0, g0);
+        const D L0 = ref_c.empty() ? NONE : data_lml(*x);
+        if (L0 > NONE / 2) {
+          int g1[KM + 1];
+          std::copy(g0, g0 + K0, g1);
+          for (int jc : ref_c) {
+            if (x->lbf[jc] <= NONE / 2) continue;
+            g1[K0] = jc;
+            if (x->cond(g1, K0 + 1)) {
+              x->edges();
+              const D L1 = data_lml(*x);
+              x->lbf[jc] = L1 > NONE / 2 ? (L1 - L0) : NONE;
             } else {
-                const int32_t s = (xi2 > xj2) ? i : j;
-                const int32_t w = (xi2 > xj2) ? j : i;
-                const double xs = (xi2 > xj2) ? xi : xj;
-                const double xw = (xi2 > xj2) ? xj : xi;
-                double E, ks, P, h;
-                apsidal_pair_eval_ordered(s, w, xs, xw, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E, &ks, &P, &h);
-                if (mode == 0) {
-                    if (E > best) best = E;
-                } else if (E >= best_in - cut) {
-                    const double q = std::exp(E - best_in);
-                    tot += q;
-                    apsidal_pair_accum_one(q, s, w, xs, kap0, ks, P, h, r, Vs, sl, sm, false, p, out_6p);
-                }
-                if (E > top_E) {
-                    top_E = E;
-                    top_s = s; top_w = w;
-                    const double mw_ = h / P;
-                    top_mw = mw_; top_ms = (Vs / ks) * (xs - r * mw_);
-                }
+              x->lbf[jc] = NONE;
             }
+          }
+          x->cond(g0, K0);
+          x->edges();
+          x->weigh();
         }
+      }
     }
-    *out_best = best;
-    *out_tot = tot;
-    out_top_sw[0] = top_s;
-    out_top_sw[1] = top_w;
-    out_top_m[0] = top_ms;
-    out_top_m[1] = top_mw;
-    *out_top_E = top_E;
-    *out_npairs = npairs;
-}
-
-void apsidal_pair_rows_f64(
-    const double* x,
-    int32_t p,
-    double kap_corr,
-    double kap_iso,
-    double phi,
-    double block_scale,
-    const double* l_score,
-    const int32_t* S_idx,
-    int32_t n_S,
-    const int32_t* npre_S,
-    const int32_t* C_idx,
-    int32_t n_C,
-    const double* RR,
-    const int32_t* rank_arr,
-    double rho,
-    double Vs,
-    double Vw,
-    const double* lp,
-    const double* sl,
-    const double* sm,
-    double best_in,
-    double cut,
-    int32_t mode,
-    double* out_6p,
-    double* out_best,
-    double* out_tot,
-    int32_t* out_top_sw,
-    double* out_top_m,
-    double* out_top_E,
-    int64_t* out_npairs
-) {
-    const double kap0 = std::max(1e-10, kap_corr + kap_iso);
-    double best = best_in;
-    double tot = 0.0;
-    int32_t top_s = out_top_sw[0];
-    int32_t top_w = out_top_sw[1];
-    double top_ms = out_top_m[0];
-    double top_mw = out_top_m[1];
-    double top_E = *out_top_E;
-    int64_t npairs = 0;
-
-    for (int32_t qi = 0; qi < n_S; ++qi) {
-        const int32_t s = S_idx[qi];
-        if (!std::isfinite(lp[s])) continue;
-        const double xs = x[s];
-        const double xs2 = xs * xs;
-        const int32_t rs = rank_arr[s];
-        const int32_t lim = std::min(npre_S[qi], n_C);
-        const double* row = RR + static_cast<std::size_t>(qi) * static_cast<std::size_t>(n_C);
-        for (int32_t t = 0; t < lim; ++t) {
-            const int32_t w = C_idx[t];
-            if (w == s || !std::isfinite(lp[w])) continue;
-            const double r = row[t];
-            if (std::abs(r) > rho) continue;
-            const double xw = x[w];
-            const double xw2 = xw * xw;
-            const double mx2 = std::max(1.0, std::max(xs2, xw2));
-            if (rank_arr[w] <= rs) continue;
-            const bool is_tie = (std::abs(xs2 - xw2) <= 1e-12 * mx2);
-            npairs += 1;
-            const double lp_sum = lp[s] + lp[w];
-            if (is_tie) {
-                double E1, ks1, P1, h1, E2, ks2, P2, h2;
-                apsidal_pair_eval_ordered(s, w, xs, xw, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E1, &ks1, &P1, &h1);
-                apsidal_pair_eval_ordered(w, s, xw, xs, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E2, &ks2, &P2, &h2);
-                const double Em = std::max(E1, E2);
-                if (mode == 0) {
-                    if (Em > best) best = Em;
-                } else {
-                    if (E1 >= best_in - cut) {
-                        const double q1 = 0.5 * std::exp(E1 - best_in);
-                        tot += q1;
-                        apsidal_pair_accum_one(q1, s, w, xs, kap0, ks1, P1, h1, r, Vs, sl, sm, true, p, out_6p);
-                    }
-                    if (E2 >= best_in - cut) {
-                        const double q2 = 0.5 * std::exp(E2 - best_in);
-                        tot += q2;
-                        apsidal_pair_accum_one(q2, w, s, xw, kap0, ks2, P2, h2, r, Vs, sl, sm, true, p, out_6p);
-                    }
-                }
-                if (Em > top_E) {
-                    top_E = Em;
-                    if (E1 >= E2) {
-                        top_s = s; top_w = w;
-                        const double mw_ = h1 / P1;
-                        top_mw = mw_; top_ms = (Vs / ks1) * (xs - r * mw_);
-                    } else {
-                        top_s = w; top_w = s;
-                        const double mw_ = h2 / P2;
-                        top_mw = mw_; top_ms = (Vs / ks2) * (xw - r * mw_);
-                    }
-                }
-            } else {
-                double E, ks, P, h;
-                apsidal_pair_eval_ordered(s, w, xs, xw, r, kap_corr, kap_iso, kap0, phi, block_scale, l_score, p, Vs, Vw, lp_sum, &E, &ks, &P, &h);
-                if (mode == 0) {
-                    if (E > best) best = E;
-                } else if (E >= best_in - cut) {
-                    const double q = std::exp(E - best_in);
-                    tot += q;
-                    apsidal_pair_accum_one(q, s, w, xs, kap0, ks, P, h, r, Vs, sl, sm, false, p, out_6p);
-                }
-                if (E > top_E) {
-                    top_E = E;
-                    top_s = s; top_w = w;
-                    const double mw_ = h / P;
-                    top_mw = mw_; top_ms = (Vs / ks) * (xs - r * mw_);
-                }
+    return pool();
+  }
+  D pool() {
+    D *o = lo.data(), *b = bf.data(), G = NONE, y = 0;
+    for (int j : near) {
+      if (at[j]) {
+        o[j] = NONE;
+        continue;
+      }
+      o[j] = both(j);
+      if (lpw) o[j] += lpw[j];
+      G = most(G, o[j]);
+    }
+    for (int j : near) y += b[j] = xexp(o[j] - G);
+    for (int j : near) b[j] /= y;
+    return G + xlog(y) - lp;
+  }
+  D fresh(D enough = NONE) {
+    for (int d = 0; d < nD; d++) {
+      if (!given(d, -1)) return NONE;
+      t[d]->weigh();
+    }
+    return look(-1, enough);
+  }
+  void place(int k) {
+    const int j = g[k] = draw(bf.data(), p, r.u());
+    gm[k] = nD > 1 && r.u() < one[j] ? all[j] | ONE : parts.draw(logs(j), r);
+    if (!gm[k]) gm[k] = 1;
+    at[j] = 1;
+  }
+  // is variant i close enough to j, in the LD of data set d, to take over a signal from it? (limits the search, not the result)
+  bool close(int d, int i, int j) const {
+    const D q = t[d]->ld.row(j)[i];
+    return i == j || q * q >= 0.1;
+  }
+  // the evaluation of all places for a signal that look() has left behind can be put aside and taken back
+  void swap(Seen& o) {
+    std::swap(bf, o.bf);
+    std::swap(lo, o.lo);
+    std::swap(one, o.one);
+    std::swap(all, o.all);
+    std::swap(near, o.near);
+    for (int d = 0; d < nD; d++) std::swap(t[d]->lbf, o.lbf[d]);
+  }
+  // Joint step on the state of variant j in data set d and the place of signal k, all else fixed and the LD-error level
+  // integrated out: either k sits at j, whose state is free, or j is flipped or an outlier and k sits close to it. A new state is
+  // proposed from the tree alone and accepted by the ratio of the evidence of k, summed over the places it may have. E: evidence
+  // of k at the present states, if look() was the last to touch it (known)
+  void exchange(int d, int j, int k, D& E, bool& known) {
+    Data& x = *t[d];
+    const int now = x.st[j];
+    D l[3], a = 0;
+    for (int s = 0; s < c.states; s++) l[s] = s == FLIP && x.kind[j] ? NONE : a += x.turn(j, s);
+    x.turn(j, now);
+    const int to = cat(l, c.states, r.u());
+    if (to == now) return;
+    auto here = [&](int i) { return i == j || (x.st[j] != CLEAN && close(d, i, j)); };
+    auto sum = [&] {
+      D y = NONE;
+      for (int i : near)
+        if (here(i)) y = join(y, lo[i]);
+      return y;
+    };
+    if (!known) E = look(g[k]);
+    known = true;
+    const D u = sum();
+    swap(aside);
+    x.turn(j, to);
+    x.renew(true);
+    const D e = look(j), v = sum();
+    if (v > NONE / 2 && xlog(r.u()) < v - u) {
+      D y = 0;
+      vector<D> all(bf);
+      for (int i : near) y += bf[i] = here(i) ? xexp(lo[i] - v) : 0;
+      for (int i : near) bf[i] /= y;
+      place(k);
+      at[g[k]] = 0;
+      bf = all;
+      E = e;
+    } else {
+      x.turn(j, now);
+      x.renew(true);
+      swap(aside);
+    }
+  }
+  // log evidence for signal k given all others, after the joint steps on the states of the variants around it
+  D others(int k) {
+    at[g[k]] = 0;
+    for (int d = 0; d < nD; d++)
+      if (!given(d, k)) {
+        std::fill(bf.begin(), bf.end(), 0.0);
+        std::fill(one.begin(), one.end(), 0.0);
+        std::fill(all.begin(), all.end(), 0u);
+        bf[g[k]] = 1;
+        near.assign(1, g[k]);
+        return NONE;
+      }
+    for (int d = 0; d < nD; d++) t[d]->weigh();
+    D E = NONE;
+    bool known = false;
+    if (c.states > 1)
+      for (int d = 0; d < nD; d++)
+        for (int j = 0; j < p; j++)
+          if (t[d]->judged(j) && !at[j] && (g[k] == j || (t[d]->st[j] != CLEAN && close(d, g[k], j)))) exchange(d, j, k, E, known);
+    return known ? E : look(g[k]);
+  }
+  // A variant that disagrees with its surroundings carries a signal, or its allele is flipped, or its z-score is wrong. Step
+  // between these explanations for every variant that has one of them: flipped or an outlier without a signal, or a signal of its
+  // own (acting in this data set only) with the allele as coded or flipped. The next one is drawn from quick weights, which
+  // settle most variants, and accepted by the exact ones
+  void explain() {
+    static const int to[4] = {FLIP, OUTLIER, CLEAN, FLIP}; // the last two with a signal
+    for (int d = 0; d < nD; d++) {
+      Data& x = *t[d];
+      bool ready = false;
+      for (int j = 0; j < p; j++) {
+        int k = 0;
+        while (k < K && g[k] != j) k++;
+        const bool own = k < K && (gm[k] & ~ONE) == 1u << d;
+        if (x.kind[j] || !(own || (k == K && x.st[j] != CLEAN && K < Kmax))) continue;
+        if (own || !ready) {
+          if (!given(d, own ? k : -1)) return;
+          x.weigh();
+          x.loads(false);
+          ready = !own;
+        }
+        at[j] = 0;
+        share();
+        at[j] = own;
+        const D signal = sub(1u << d) + more[own ? K - 1 : K] - lp + (lpw ? lpw[j] : 0);
+        const int now = own ? (x.st[j] == CLEAN ? 2 : 3) : x.st[j] == FLIP ? 0 : 1;
+        D l[4] = {NONE, NONE, NONE, NONE}, a = x.turn(j, CLEAN);
+        l[2] = a + x.single(j, true) + signal;
+        a += x.turn(j, FLIP);
+        l[0] = a;
+        l[3] = a + x.single(j, true) + signal;
+        if (c.states > OUTLIER) l[1] = a += x.turn(j, OUTLIER);
+        const int i = cat(l, 4, r.u());
+        x.turn(j, to[i]);
+        if (i == now) continue;
+        auto lack = [&](int e) { // of the quick weight of explanation e, which must be the present state of j
+          if (e < 2) return 0.0;
+          const D q = x.single(j, true);
+          return x.single(j, false) - q;
+        };
+        a = lack(i);
+        x.turn(j, to[now]);
+        a -= lack(now);
+        if (xlog(r.u()) > a) continue;
+        x.turn(j, to[i]);
+        if (i >= 2 && !own) {
+          g[K] = j;
+          gm[K++] = 1u << d;
+          at[j] = 1;
+          ready = false;
+        } else if (i < 2 && own)
+          drop(k);
+      }
+    }
+  }
+  void record(int it) {
+    const D* b = bf.data();
+    for (int j : near) {
+      pip[j] += b[j];
+      if (b[j] > 1e-6) {
+        out->idx.push_back(j);
+        out->val.push_back((float)b[j]);
+        if (nD > 1) {
+          D a[DM];
+          parts.act(logs(j), a);
+          for (int d = 0; d < nD; d++) own[(size_t)d * p + j] += b[j] * (one[j] * (all[j] >> d & 1) + (1 - one[j]) * a[d]);
+        }
+      }
+    }
+    if ((int)out->idx.size() > out->ptr.back()) {
+      out->sw.push_back(it);
+      out->ptr.push_back((int)out->idx.size());
+    }
+  }
+  void drop(int k) {
+    at[g[k]] = 0;
+    g[k] = g[K - 1];
+    gm[k] = gm[K - 1];
+    K--;
+  }
+  // log density of the present explanation of the data (causal set, states of the variants, shrinkage and noise; averaged over
+  // the LD-error level)
+  D density() {
+    D L = 0;
+    for (int k = 0, ones = 0; k < K; ones += gm[k++] >> 31) {
+      share(ones, k);
+      L += more[k] - lp + sub(gm[k]) + (lpw ? lpw[g[k]] : 0);
+    }
+    for (int d = 0; d < nD; d++) {
+      if (!given(d, -1)) return NONE;
+      Data& x = *t[d];
+      L += x.weigh() + x.G.ln[x.iu];
+      for (int j = 0; j < p; j++) L += x.st[j] != CLEAN && !x.kind[j] ? x.state(j) : 0;
+      D A[KM * KM], u[KM], q, l;
+      for (int a = 0; a < x.K; a++) {
+        u[a] = x.z[x.g[a]];
+        for (int b = 0; b < x.K; b++) {
+          A[a * x.K + b] = x.nest
+              ? x.rg[a][x.g[b]] * (1 + std::min(x.own[x.g[a]], x.own[x.g[b]])) + (a == b ? x.G.nug[x.iu] : 0)
+              : x.rg[a][x.g[b]] + (a == b ? x.own[x.g[a]] + x.G.nug[x.iu] : 0);
+          for (int c_ = 0; c_ < x.K; c_++) A[a * x.K + b] += x.rg[a][x.g[c_]] * most(x.pv[x.g[c_]], x.w[c_] * x.w[c_]) * x.rg[b][x.g[c_]];
+        }
+      }
+      if (x.K && !normal(x.K, A, u, q, l)) return NONE;
+      if (x.K) L -= 0.5 * (q + l);
+    }
+    return L;
+  }
+  // an explanation of the data: causal set, states of the variants, noise levels
+  struct State {
+    D L = NONE; // its log density
+    int K = 0, g[KM + 1] = {0};
+    unsigned gm[KM + 1] = {0};
+    vector<vector<signed char>> st;
+    vector<int> level;
+  };
+  State save() {
+    State s;
+    s.L = density();
+    s.K = K;
+    std::copy(g, g + K, s.g);
+    std::copy(gm, gm + K, s.gm);
+    for (Data* x : t) {
+      s.st.push_back(x->st);
+      s.level.insert(s.level.end(), {x->ia, x->ip, x->iu});
+    }
+    return s;
+  }
+  void load(const State& s) {
+    std::fill(at.begin(), at.end(), 0);
+    K = s.K;
+    for (int k = 0; k < K; k++) {
+      g[k] = s.g[k];
+      gm[k] = s.gm[k];
+      at[g[k]] = 1;
+    }
+    for (int d = 0; d < nD; d++) {
+      Data& x = *t[d];
+      x.take(s.st.empty() ? vector<signed char>(p, CLEAN) : s.st[d]);
+      x.ia = s.level.empty() ? 0 : s.level[3 * d];
+      x.ip = s.level.empty() ? 0 : s.level[3 * d + 1];
+      x.iu = s.level.empty() ? 0 : s.level[3 * d + 2];
+    }
+  }
+  void sweep(int it, bool keep) {
+    for (int d = 0; d < nD; d++) {
+      Data& x = *t[d];
+      given(d, -1);
+      x.levels(r, keep ? hp + (size_t)d * x.G.nP : nullptr);
+      if (c.states > 1) {
+        if (it % 4 == 0) x.codings(r);
+        x.states(r);
+      }
+      if (keep) {
+        const Par q = x.par();
+        D* f = info + 4 * d;
+        f[0] += q.a;
+        f[1] += q.phi;
+        f[2] += q.nug;
+        f[3] += x.T;
+        D* s = sf + (size_t)2 * p * d;
+        if (c.states > 1)
+          for (int j = 0; j < p; j++)
+            if (x.st[j] != CLEAN) s[(size_t)(x.st[j] - 1) * p + j] += 1;
+      }
+    }
+    if (c.states > 1) explain();
+    // every signal in turn, in rotated order: the last one is a uniform pick and doubles as the candidate for removal
+    const int n = K, first = K ? std::min((int)(r.u() * K), K - 1) : 0;
+    int last = -1;
+    D El = 0, H[KM + 1];
+    for (int i = 0; i < n; i++) {
+      const int k = (first + i) % n;
+      const D E = others(k);
+      if (keep) {
+        record(it);
+        H[k] = 0;
+        if (it % 2 == 1)
+          for (int j : near)
+            if (bf[j] > 1e-300) H[k] -= bf[j] * xlog(bf[j]);
+      }
+      place(k);
+      last = k;
+      El = E;
+    }
+    if (keep && it % 2 == 1) {
+      Snap q;
+      q.K = K;
+      for (int k = 0; k < K; k++) {
+        q.g[k] = g[k];
+        q.m[k] = gm[k];
+        q.H[k] = H[k];
+      }
+      snaps.push_back(q);
+    }
+    if (r.u() < 0.5) {
+      if (K < Kmax) {
+        const D enough = xlog(r.u()) - more[K] + xlog(K + 1.0);
+        if (fresh(enough) > enough) place(K++);
+      }
+    } else if (last >= 0 && xlog(r.u()) < xlog((D)K) - more[K - 1] - El)
+      drop(last);
+    if (keep) {
+      Kh[K] += 1;
+      if (elbo_sum) elbo_sum[0] += save().L;
+      if (beta_sum) {
+        for (int d = 0; d < nD; d++) {
+          const Data& td = *t[d];
+          const int kd = td.K;
+          if (kd <= 0) continue;
+          D A_m[KM * KM], Inv_m[KM * KM], rhs[KM];
+          for (int a = 0; a < kd; a++) {
+            rhs[a] = td.z[td.g[a]];
+            const D inv_va = 1.0 / most(td.pv[td.g[a]], 1e-6);
+            for (int b = 0; b < kd; b++) {
+              const D r_ab = td.rg[a][td.g[b]];
+              A_m[a * kd + b] = td.nest
+                  ? r_ab * (1.0 + std::min(td.own[td.g[a]], td.own[td.g[b]])) + (a == b ? inv_va + td.G.nug[td.iu] : 0)
+                  : r_ab + (a == b ? inv_va + td.own[td.g[a]] + td.G.nug[td.iu] : 0);
             }
+          }
+          if (invert(kd, A_m, Inv_m)) {
+            for (int a = 0; a < kd; a++) {
+              D s_v = 0;
+              for (int b = 0; b < kd; b++) s_v += Inv_m[a * kd + b] * rhs[b];
+              beta_sum[(size_t)d * p + td.g[a]] += s_v;
+            }
+          }
         }
+      }
     }
-    *out_best = best;
-    *out_tot = tot;
-    out_top_sw[0] = top_s;
-    out_top_sw[1] = top_w;
-    out_top_m[0] = top_ms;
-    out_top_m[1] = top_mw;
-    *out_top_E = top_E;
-    *out_npairs = npairs;
-}
+  }
+};
 
-int32_t apsidal_has_openmp(void) {
+// eigenvectors of a symmetric matrix by Jacobi rotations: A (destroyed) -> eigenvalues on the diagonal, U'A U = diag, rows of U
+// are the vectors. Off-diagonal elements below 1e-10 of the mean eigenvalue are left alone
+static void jacobi(int m, vector<D>& A, vector<D>& U) {
+  U.assign((size_t)m * m, 0);
+  D tiny = 0;
+  for (int i = 0; i < m; i++) {
+    U[(size_t)i * m + i] = 1;
+    tiny += 1e-10 * std::fabs(A[(size_t)i * m + i]) / m;
+  }
+  bool done = false;
+  for (int sweep = 0; sweep < 40 && !done; sweep++) {
+    done = true;
+    for (int i = 0; i < m; i++)
+      for (int j = i + 1; j < m; j++) {
+        const D a = A[(size_t)i * m + j];
+        if (std::fabs(a) <= tiny) continue;
+        done = false;
+        const D th = (A[(size_t)j * m + j] - A[(size_t)i * m + i]) / (2 * a),
+                t = (th < 0 ? -1 : 1) / (std::fabs(th) + std::sqrt(1 + th * th)), c = 1 / std::sqrt(1 + t * t), s = t * c;
+        for (int k = 0; k < m; k++) {
+          const D x = A[(size_t)k * m + i], y = A[(size_t)k * m + j];
+          A[(size_t)k * m + i] = c * x - s * y;
+          A[(size_t)k * m + j] = s * x + c * y;
+        }
+        D *ai = &A[(size_t)i * m], *aj = &A[(size_t)j * m], *ui = &U[(size_t)i * m], *uj = &U[(size_t)j * m];
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+        for (int k = 0; k < m; k++) {
+          const D x = ai[k], y = aj[k], p_ = ui[k], q = uj[k];
+          ai[k] = c * x - s * y;
+          aj[k] = s * x + c * y;
+          ui[k] = c * p_ - s * q;
+          uj[k] = s * p_ + c * q;
+        }
+      }
+  }
+}
+// Evidence of a causal set in a region that may also hold a polygenic background, with the size of the background integrated out.
+// It is computed on the leading directions of the region: the eigenvectors of the LD matrix down to the point where even the
+// largest background considered would only double the variance; what lies below is judged at the signals (fine scale). The noise
+// levels are those read off the tree.
+// Large regions are done in tiles, so that the work grows in proportion to the region: a log likelihood is a sum over variants
+// (log det A = sum_j [log A]_jj, z'Az = sum_j z_j [Az]_j), every variant is counted once, in the core of one tile, and evaluated
+// together with the variants in strongest LD with the core, its halo. Cores are runs of the depth-first order of the spanning
+// tree, CORE mean LD scores long; a halo has HALO.
+static D dot(const D* a, const D* b, int n) {
+  D t = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : t)
+#endif
+  for (int j = 0; j < n; j++) t += a[j] * b[j];
+  return t;
+}
+static void add(vector<D>& y, D f, const D* x) { // y += f x
+  D* o = y.data();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+  for (size_t j = 0; j < y.size(); j++) o[j] += f * x[j];
+}
+// leading directions of a set of variants C, the first `core` of which are counted here: eigenvectors U (rows), square roots of
+// the eigenvalues, scores y of the z-scores (variance 1 under pure sampling noise) and yc of their core part, share c of every
+// direction that lies in the core, background load lam (1: as an average variant), noise of its own
+struct Tile {
+  int n, core, m = 0;
+  vector<int> C;
+  vector<D> U, root, y, yc, c, lam, own;
+  Tile(const Data& x, vector<int> C_, int core_, D cut, D lb, const D* level)
+      : n((int)C_.size()), core(core_), C(std::move(C_)) {
+    // representatives: the variant with the largest residual LD score, again and again. Their residual LD rows, made orthonormal,
+    // are the basis Q; one product with R per representative updates all LD scores and gives R Q as well
+    vector<D> R((size_t)n * n), rest(n), score(n), Q, RQ, v(n), w(n);
+    const Ref& rf = x.ld.f;
+    if (!rf.R && !rf.ptr && !rf.Xo.empty() && rf.Yo.empty()) {
+      const int m_ref = rf.n;
+      vector<D> Xc((size_t)n * m_ref);
+      for (int i = 0; i < n; i++) {
+        const D* src = rf.Xo.data() + (size_t)C[i] * m_ref;
+        std::copy(src, src + m_ref, Xc.data() + (size_t)i * m_ref);
+      }
+      constexpr int JB = 64;
+      for (int i0 = 0; i0 < n; i0 += 4) {
+        const int i_end = std::min(i0 + 4, n);
+        for (int j0 = 0; j0 <= i0; j0 += JB) {
+          const int j_end = std::min(j0 + JB, n);
+          if (i_end - i0 == 4) {
+            const D* a0 = Xc.data() + (size_t)(i0 + 0) * m_ref;
+            const D* a1 = Xc.data() + (size_t)(i0 + 1) * m_ref;
+            const D* a2 = Xc.data() + (size_t)(i0 + 2) * m_ref;
+            const D* a3 = Xc.data() + (size_t)(i0 + 3) * m_ref;
+            const int j_lim = std::min(j_end, i0 + 4);
+            for (int j = j0; j < j_lim; j++) {
+              const D* b = Xc.data() + (size_t)j * m_ref;
+              D s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : s0, s1, s2, s3)
+#endif
+              for (int k_ = 0; k_ < m_ref; k_++) {
+                const D bv = b[k_];
+                s0 += a0[k_] * bv; s1 += a1[k_] * bv; s2 += a2[k_] * bv; s3 += a3[k_] * bv;
+              }
+              if (j <= i0 + 0) { const D v0 = (j == i0 + 0 && rf.one) ? 1.0 : rf.fix(s0); R[(size_t)(i0 + 0) * n + j] = R[(size_t)j * n + (i0 + 0)] = v0; }
+              if (j <= i0 + 1) { const D v1 = (j == i0 + 1 && rf.one) ? 1.0 : rf.fix(s1); R[(size_t)(i0 + 1) * n + j] = R[(size_t)j * n + (i0 + 1)] = v1; }
+              if (j <= i0 + 2) { const D v2 = (j == i0 + 2 && rf.one) ? 1.0 : rf.fix(s2); R[(size_t)(i0 + 2) * n + j] = R[(size_t)j * n + (i0 + 2)] = v2; }
+              if (j <= i0 + 3) { const D v3 = (j == i0 + 3 && rf.one) ? 1.0 : rf.fix(s3); R[(size_t)(i0 + 3) * n + j] = R[(size_t)j * n + (i0 + 3)] = v3; }
+            }
+          } else {
+            for (int i = i0; i < i_end; i++) {
+              const D* ai = Xc.data() + (size_t)i * m_ref;
+              const int j_lim = std::min(j_end, i + 1);
+              for (int j = j0; j < j_lim; j++) {
+                const D* bj = Xc.data() + (size_t)j * m_ref;
+                D s_ = 0;
+#if defined(_OPENMP) && !defined(__clang__)
+#pragma omp simd reduction(+ : s_)
+#endif
+                for (int k_ = 0; k_ < m_ref; k_++) s_ += ai[k_] * bj[k_];
+                const D v_ = (i == j && rf.one) ? 1.0 : rf.fix(s_);
+                R[(size_t)i * n + j] = R[(size_t)j * n + i] = v_;
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for (int i = 0; i < n; i++)
+        for (int j = 0; j <= i; j++) R[(size_t)i * n + j] = R[(size_t)j * n + i] = x.ld.f.at(C[i], C[j]);
+    }
+    for (int i = 0; i < n; i++) {
+      rest[i] = R[(size_t)i * n + i];
+      score[i] = dot(&R[(size_t)i * n], &R[(size_t)i * n], n);
+    }
+    vector<D> P; // residual LD rows of the representatives: R = P'P + what is left
+    int k = 0;
+    while (k < n) {
+      int b = -1;
+      D e = 0.25 * cut; // deep enough for the directions at the cut to be found to a few per cent
+      for (int i = 0; i < n; i++)
+        if (rest[i] >= 1e-3 && score[i] / rest[i] > e * (1 + 1e-9)) {
+          e = score[i] / rest[i];
+          b = i;
+        }
+      if (b < 0) break;
+      const D* r = &R[(size_t)b * n];
+      std::copy(r, r + n, v.begin());
+      for (int a = 0; a < k; a++) add(v, -P[(size_t)a * n + b], &P[(size_t)a * n]);
+      for (D& y : v) y /= std::sqrt(rest[b]);
+      for (int i = 0; i < n; i++) w[i] = dot(&R[(size_t)i * n], v.data(), n);
+      vector<D> q(v), Rq(w), left(w);
+      for (int a = 0; a < k; a++) add(left, -dot(&P[(size_t)a * n], v.data(), n), &P[(size_t)a * n]);
+      const D vv = dot(v.data(), v.data(), n);
+      for (int i = 0; i < n; i++) {
+        score[i] -= v[i] * (2 * left[i] - v[i] * vv);
+        rest[i] -= v[i] * v[i];
+      }
+      P.insert(P.end(), v.begin(), v.end());
+      for (int pass = 0; pass < 2; pass++)
+        for (int a = 0; a < k; a++) {
+          const D f = -dot(&Q[(size_t)a * n], q.data(), n);
+          add(q, f, &Q[(size_t)a * n]);
+          add(Rq, f, &RQ[(size_t)a * n]);
+        }
+      const D size = std::sqrt(dot(q.data(), q.data(), n));
+      for (D& y : q) y /= size;
+      for (D& y : Rq) y /= size;
+      Q.insert(Q.end(), q.begin(), q.end());
+      RQ.insert(RQ.end(), Rq.begin(), Rq.end());
+      k++;
+    }
+    vector<D> M((size_t)k * k), V;
+    for (int a = 0; a < k; a++)
+      for (int b = 0; b <= a; b++) M[(size_t)a * k + b] = M[(size_t)b * k + a] = dot(&Q[(size_t)a * n], &RQ[(size_t)b * n], n);
+    jacobi(k, M, V);
+    for (int i = 0; i < k; i++) {
+      const D th = M[(size_t)i * k + i];
+      if (th < cut) continue;
+      U.resize((size_t)(m + 1) * n, 0);
+      D *u = &U[(size_t)m * n], t = 0, f = 0, fc = 0, s = 0;
+      for (int b = 0; b < k; b++)
+        for (int j = 0; j < n; j++) u[j] += V[(size_t)i * k + b] * Q[(size_t)b * n + j];
+      for (int j = 0; j < n; j++) {
+        t += u[j] * u[j] * x.own[C[j]];
+        f += u[j] * x.z[C[j]];
+        if (j + 1 == core) fc = f;
+        if (j < core) s += u[j] * u[j];
+      }
+      root.push_back(std::sqrt(th));
+      y.push_back(f / root[m]);
+      yc.push_back(fc / root[m]);
+      c.push_back(s);
+      lam.push_back(th / lb);
+      own.push_back((level[0] + level[2] + t) / th);
+      m++;
+    }
+  }
+};
+struct Bulk {
+  Data& x;
+  const D* post;
+  vector<Tile> tiles;
+  D dirs = 0, noise, phi; // number of independent directions of the region; noise of its own at every variant; LD error
+  static constexpr D CORE = 16, HALO = 8;
+  // sizes of the background in units of the noise at an average variant, equally likely; if its size is known, that one. If the
+  // number of people n is known, the size is n h2 / M per variant and unit of LD score, h2 a priori Beta(1, 5): no background can
+  // explain more than the heritability of a trait
+  static constexpr int NW = 10;
+  D size[NW] = {0, .1, .2, .5, 1, 2, 4, 8, 15, 30}, largest = 30;
+  // one signal as the leading directions of every tile see it: loading F, its core part Fc, shape S of the LD error; empty where
+  // the signal has no LD with the tile
+  struct View {
+    vector<vector<D>> F, Fc, S;
+  };
+  std::map<int, View> views;
+  std::map<std::pair<int, int>, vector<D>> quiet; // gain of a tile without LD to the signals, by tile and signal energy
+  vector<int> home;                               // the tile whose core holds a variant
+  // flip: share of the sweeps in which the allele of a variant was flipped, then in which it was an outlier; its state is the frequent one
+  Bulk(Data& x_, const D* post_, const D* flip, const D* level)
+      : x(x_), post(post_), noise(level[0] + level[2]), phi(level[1]), home(x_.p, -1) {
+    vector<signed char> st(x.p);
+    for (int j = 0; j < x.p; j++) st[j] = flip[j] > 0.5 ? FLIP : flip[x.p + j] > 0.5 ? OUTLIER : CLEAN;
+    x.take(st);
+    const vector<int> line = walk();
+    const D N = (D)line.size(), lb = 1 + x.in.r2bar * (N - 1); // mean LD score
+    if (N < 1) return;
+    dirs = N / lb;
+    known = (int)N;
+    if (x.in.ground >= 0) std::fill(size, size + NW, x.in.ground * lb);
+    largest = most(largest, size[NW - 1]);
+    static constexpr int TILE_CAP = 2048;
+    const int T = std::min((int)std::ceil(CORE * lb), TILE_CAP), k = (int)std::ceil(N / T);
+    vector<int> cut{0};
+    for (int i = 1; i < k; i++) cut.push_back(quietest(line, (int)(N * i / k), T / 4, (int)lb + 1));
+    cut.push_back((int)N);
+    vector<vector<int>> tile_C;
+    vector<int> tile_core;
+    tile_C.reserve(k);
+    tile_core.reserve(k);
+    for (int i = 0; i < k; i++) {
+      vector<int> C(line.begin() + cut[i], line.begin() + cut[i + 1]);
+      const int core = (int)C.size();
+      if (!core) continue;
+      const int tid_ = (int)tile_C.size();
+      for (int j : C) home[j] = tid_;
+      if (k > 1) surround(C, std::min((int)std::ceil(HALO * lb), TILE_CAP / 4));
+      tile_C.push_back(std::move(C));
+      tile_core.push_back(core);
+    }
+    const int nt = (int)tile_C.size();
+    vector<std::optional<Tile>> built(nt);
 #ifdef _OPENMP
-    return 1;
+#pragma omp parallel for schedule(dynamic) if (nt > 1)
+#endif
+    for (int t = 0; t < nt; t++) {
+      built[t].emplace(x, std::move(tile_C[t]), tile_core[t], lb / largest, lb, level);
+    }
+    tiles.reserve(nt);
+    for (int t = 0; t < nt; t++) tiles.push_back(std::move(*built[t]));
+    for (const Gap& g : x.ld.gaps)
+      for (int a = g.n; a-- > 0;)
+        if (home[g.at[a]] >= 0) home[g.j] = home[g.at[a]];
+  }
+  // the variants in line: along the longest path of every tree, with all side branches at the place where they leave it
+  vector<int> walk() const {
+    const int p = x.p;
+    vector<vector<int>> nb(p);
+    for (int j = 0; j < p; j++)
+      if (x.pa[j] >= 0) {
+        nb[j].push_back(x.pa[j]);
+        nb[x.pa[j]].push_back(j);
+      }
+    vector<int> line, up(p), size(p), order;
+    // breadth-first order of a tree from a given variant; the last one reached is an end of a longest path
+    auto spread = [&](int from) {
+      order.assign(1, from);
+      up[from] = -1;
+      for (size_t i = 0; i < order.size(); i++)
+        for (int c : nb[order[i]])
+          if (c != up[order[i]]) {
+            up[c] = order[i];
+            order.push_back(c);
+          }
+      return order.back();
+    };
+    for (int i = 0; i < p; i++)
+      if (const int r = x.ord[i]; x.pa[r] < 0) {
+        const int end = spread(r);
+        spread(end);
+        for (int j : order) size[j] = 1;
+        for (size_t i = order.size(); i-- > 1;) size[up[order[i]]] += size[order[i]];
+        vector<int> stack{end};
+        while (!stack.empty()) {
+          const int j = stack.back();
+          stack.pop_back();
+          if (x.kind[j] == KNOWN && x.st[j] != OUTLIER) line.push_back(j);
+          vector<int> c;
+          for (int i : nb[j])
+            if (i != up[j]) c.push_back(i);
+          std::sort(c.begin(), c.end(), [&](int a, int b) { return size[a] != size[b] ? size[a] > size[b] : a < b; });
+          stack.insert(stack.end(), c.begin(), c.end()); // the largest branch comes last
+        }
+      }
+    return line;
+  }
+  // the place within `reach` of `at` with the smallest z-scores around it, so that no strong signal straddles a cut
+  int quietest(const vector<int>& line, int at, int reach, int width) const {
+    int best = at;
+    D m = -NONE;
+    for (int c = at - reach; c <= at + reach; c++) {
+      if (c < 1 || c >= (int)line.size()) continue;
+      D e = 0;
+      for (int i = std::max(c - width, 0); i < std::min(c + width, (int)line.size()); i++) e = most(e, std::fabs(x.z0[line[i]]));
+      if (e < m || (e == m && std::abs(c - at) < std::abs(best - at))) {
+        m = e;
+        best = c;
+      }
+    }
+    return best;
+  }
+  // add the variants in strongest LD with a set: by the sum of r^2 with up to 64 members spread over it
+  void surround(vector<int>& C, int more) const {
+    vector<D> h(x.p, 0), row(x.p);
+    const int core = (int)C.size(), step = (core + 63) / 64;
+    for (int i = step / 2; i < core; i += step) {
+      x.ld.f.fill(C[i], row.data());
+      for (int j = 0; j < x.p; j++) h[j] += row[j] * row[j];
+    }
+    for (int j : C) h[j] = -1;
+    vector<int> o;
+    for (int j = 0; j < x.p; j++)
+      if (x.kind[j] == KNOWN && h[j] > 0) o.push_back(j);
+    more = std::min(more, (int)o.size());
+    std::partial_sort(o.begin(), o.begin() + more, o.end(), [&](int a, int b) { return h[a] != h[b] ? h[a] > h[b] : a < b; });
+    C.insert(C.end(), o.begin(), o.begin() + more);
+  }
+  const View& view(int j) {
+    auto it = views.find(j);
+    if (it != views.end()) return it->second;
+    View& v = views[j];
+    const D* o = x.ld.row(j);
+    for (const Tile& t : tiles) {
+      vector<D> F, Fc, S, r(t.n);
+      bool any = false;
+      for (int i = 0; i < t.n; i++) any |= (r[i] = o[t.C[i]]) != 0;
+      if (any)
+        for (int i = 0; i < t.m; i++) {
+          const D* u = &t.U[(size_t)i * t.n];
+          D k = 0;
+          for (int a = 0; a < t.n; a++) k += u[a] * u[a] * skew(r[a]);
+          F.push_back(dot(u, r.data(), t.n) / t.root[i]);
+          Fc.push_back(dot(u, r.data(), t.core) / t.root[i]);
+          S.push_back(k);
+        }
+      v.F.push_back(F);
+      v.Fc.push_back(Fc);
+      v.S.push_back(S);
+    }
+    return v;
+  }
+  // effects b of a causal set by least squares, variance v of their prior (an effect larger than its scale widens it), z-scores u
+  // with noise R + O, O the noise every variant has of its own, with the LD error e that signals of this energy bring:
+  // b = V R (R V R + R + O)^-1 u = (R + V^-1 + O R^-1 V^-1)^-1 u
+  // var: variance of what is not known about each effect
+  bool fit(const int* g, int K, D e, D* R, D* u, D* b, D* v, D* var = nullptr) const {
+    D A[KM * KM], I[KM * KM], J[KM * KM], Om[KM * KM], OJ[KM * KM];
+    bool noisy = false;
+    for (int a = 0; a < K; a++) {
+      u[a] = x.z[g[a]];
+      for (int c = 0; c < K; c++) R[a * K + c] = x.ld.at(g[a], g[c]);
+    }
+    for (int a = 0; a < K; a++)
+      for (int c = 0; c < K; c++) {
+        Om[a * K + c] = x.nest
+            ? R[a * K + c] * std::min(x.own[g[a]], x.own[g[c]]) + (a == c ? noise + e : 0)
+            : (a == c ? x.own[g[a]] + noise + e : 0);
+        noisy |= Om[a * K + c] != 0;
+      }
+    if (noisy) {
+      for (int a = 0; a < K; a++)
+        for (int c = 0; c < K; c++) A[a * K + c] = R[a * K + c] + (a == c ? x.c.eps : 0);
+      if (!invert(K, A, J)) return false;
+      for (int a = 0; a < K; a++)
+        for (int c = 0; c < K; c++) {
+          D s_ = 0;
+          for (int d_ = 0; d_ < K; d_++) s_ += Om[a * K + d_] * J[d_ * K + c];
+          OJ[a * K + c] = s_;
+        }
+    }
+    for (int pass = 0; pass < 2; pass++) {
+      for (int a = 0; a < K; a++) v[a] = pass ? most(x.pv[g[a]], b[a] * b[a]) : x.pv[g[a]];
+      for (int a = 0; a < K; a++)
+        for (int c = 0; c < K; c++)
+          A[a * K + c] = R[a * K + c] + (a == c ? 1 / v[a] : 0) + (noisy ? OJ[a * K + c] / v[c] : 0);
+      if (!invert(K, A, I)) return false;
+      for (int a = 0; a < K; a++) {
+        b[a] = 0;
+        for (int c = 0; c < K; c++) b[a] += I[a * K + c] * u[c];
+      }
+    }
+    for (int a = 0; var && a < K; a++) {
+      var[a] = 1;
+      for (int c = 0; c < K; c++) var[a] -= I[a * K + c] * R[c * K + a];
+      var[a] = most(v[a] * var[a], 1e-12);
+    }
+    return true;
+  }
+  // LD error that a causal set brings: phi times the energy of its signals; -1: no fit
+  D lderror(const int* g, int K) const {
+    D R[KM * KM], u[KM], b[KM], v[KM], T = 0;
+    for (int a = 0; a < K; a++) T = most(T, x.z[g[a]] * x.z[g[a]] / (1 + x.own[g[a]]));
+    if (!K || !(phi > 0)) return 0;
+    if (!fit(g, K, phi * T, R, u, b, v)) return -1;
+    D E = 0;
+    for (int a = 0; a < K; a++)
+      for (int c = 0; c < K; c++) E += b[a] * R[a * K + c] * b[c];
+    return phi * most(E, 0);
+  }
+  // log evidence E[m] of the first m = 0 .. K signals of a causal set, averaged over background sizes w and LD-error levels phi:
+  // (1) the z-scores at the signals, exact whatever the reference: N(0, N_g + R_gg v R_gg), N_g = R_gg + w/lb (R^2)_gg the noise
+  // of sampling and background; (2) the leading directions: energy the signals remove there, and gain of the variance V_i = 1 +
+  // own_i + w lam_i + phi L_i of what they leave, r_i; (3) the fine scale.
+  // The pattern of a signal reaches over many tiles; it is counted once, at the signal: with r0 = residuals after all K signals,
+  // c = change of the effects, r'Dr = r0'D r0 + sum over signals a of c_a F_a'D (r0 + r), in the tile whose core holds a
+  bool evidence(const int* g, int K, D* E) {
+    const int nP = x.G.nP;
+    D b[KM + 1][KM], T[KM + 1], Q[KM + 1][NW] = {{0}}, R[KM * KM], u[KM], v[KM];
+    int step[KM + 1];
+    const D err = lderror(g, K);
+    if (err < 0) return false;
+    for (int m = 0; m <= K; m++) {
+      T[m] = 0;
+      if (m && (!fit(g, m, err, R, u, b[m], v) || !at_signals(g, m, R, u, v, Q[m]))) return false;
+      for (int a = 0; a < m; a++)
+        for (int c = 0; c < m; c++) T[m] += b[m][a] * R[a * m + c] * b[m][c];
+      step[m] = T[m] > 0 ? (int)std::floor(64 * xlog(T[m]) + 0.5) : -1000000; // to 1.5%, so that quiet tiles are done once
+      T[m] = T[m] > 0 ? xexp(step[m] / 64.0) : 0;
+    }
+    vector<const View*> w(K);
+    for (int a = 0; a < K; a++) w[a] = &view(g[a]);
+    vector<vector<D>> sum(K + 1, vector<D>((size_t)NW * nP, 0));
+    vector<D> r0, r, e0, e, load;
+    for (int t = 0; t < (int)tiles.size(); t++) {
+      const Tile& q = tiles[t];
+      bool near = false;
+      for (int a = 0; a < K; a++) near |= !w[a]->F[t].empty();
+      e0.resize(q.m);
+      if (!near) {
+        for (int m = 0; m <= K; m++) {
+          vector<D>& h = quiet[{t, step[m]}];
+          if (h.empty()) {
+            h.assign((size_t)NW * nP, 0);
+            load.assign(q.m, 0);
+            for (int i = 0; i < q.m; i++) e0[i] = q.y[i] * q.yc[i];
+            gain(q, e0.data(), load.data(), T[m], h.data());
+          }
+          for (size_t i = 0; i < h.size(); i++) sum[m][i] += h[i];
+        }
+        continue;
+      }
+      r0 = q.y;
+      e0 = q.yc;
+      for (int a = 0; a < K; a++)
+        if (!w[a]->F[t].empty())
+          for (int i = 0; i < q.m; i++) {
+            r0[i] -= w[a]->F[t][i] * b[K][a];
+            e0[i] -= w[a]->Fc[t][i] * b[K][a];
+          }
+      for (int i = 0; i < q.m; i++) e0[i] *= r0[i];
+      for (int m = 0; m <= K; m++) {
+        r = q.y;
+        load.assign(q.m, 0);
+        for (int a = 0; a < m; a++)
+          if (!w[a]->F[t].empty())
+            for (int i = 0; i < q.m; i++) {
+              r[i] -= w[a]->F[t][i] * b[m][a];
+              load[i] += x.c.s2 * w[a]->S[t][i] * b[m][a] * b[m][a];
+            }
+        for (int i = 0; i < q.m; i++) load[i] += (q.y[i] - r[i]) * (q.y[i] - r[i]);
+        e = e0;
+        for (int a = 0; a < K; a++)
+          if (home[g[a]] == t) {
+            const D c = b[K][a] - (a < m ? b[m][a] : 0);
+            for (int i = 0; i < q.m; i++) e[i] += c * w[a]->F[t][i] * (r0[i] + r[i]);
+          }
+        gain(q, e.data(), load.data(), T[m], sum[m].data());
+      }
+    }
+    // what the leading directions say at the signals: predictions s, share S of R_gg
+    vector<D> s(K, 0), S((size_t)K * K, 0), fine((size_t)(K + 1) * nP, 0);
+    for (int a = 0; a < K; a++) {
+      const int t = home[g[a]];
+      if (t < 0) continue;
+      s[a] = dot(w[a]->F[t].data(), tiles[t].y.data(), tiles[t].m);
+      for (int c = 0; c < K; c++)
+        if (!w[c]->F[t].empty()) {
+          const D y = 0.5 * dot(w[a]->F[t].data(), w[c]->F[t].data(), tiles[t].m);
+          S[a * K + c] += y;
+          S[c * K + a] += y;
+        }
+    }
+    for (int m = 1; m <= K; m++)
+      add(g, m, K, b[m - 1], b[m], R, u, s.data(), S.data(), T[K], &fine[(size_t)(m - 1) * nP], &fine[(size_t)m * nP]);
+    for (int m = 0; m <= K; m++) {
+      D lead = 0;
+      for (int a = 0; a < m; a++) {
+        lead += b[m][a] * s[a];
+        for (int c = 0; c < m; c++) lead -= 0.5 * b[m][a] * S[a * K + c] * b[m][c];
+      }
+      E[m] = NONE;
+      for (int i = 0; i < NW; i++)
+        for (int c = 0; c < nP; c++)
+          if (post[c] > 1e-300)
+            E[m] = join(E[m], sum[m][(size_t)i * nP + c] + Q[m][i] + lead + fine[(size_t)m * nP + c] + xlog(post[c]));
+    }
+    return true;
+  }
+  // Fine-scale evidence of the m-th signal given the others, added to `from`, for every LD-error level. It moves the effects by
+  // d; along this contrast the leading directions leave the data y = d'(u - s - (R - S) b) with variance H = d'(R - S) d, where
+  // the signal predicts H: N(y; H, n H) against N(y; 0, n H), noise n = 1 + phi T + own noise, T the energy of all signals (with
+  // which phi was fitted). As in the sampler, the reference may be wrong about a variant, with probability pu: the z-score is
+  // then anywhere between 0 and its prediction s without a signal, and anything with one. So a variant that disagrees with its
+  // near-duplicates cannot outweigh the rest of the region
+  void add(const int* g, int m, int K, const D* before, const D* after, const D* R, const D* u, const D* s, const D* S, D T,
+           const D* from, D* to) const {
+    const int j = m - 1;
+    D d[KM] = {0}, y = 0, H = 0;
+    for (int a = 0; a < m; a++) d[a] = after[a] - (a < j ? before[a] : 0);
+    for (int a = 0; a < m; a++) {
+      D e = u[a] - s[a];
+      for (int c = 0; c < j; c++) e -= (R[a * K + c] - S[a * K + c]) * before[c];
+      y += d[a] * e;
+      for (int c = 0; c < m; c++) H += d[a] * (R[a * K + c] - S[a * K + c]) * d[c];
+    }
+    const D d2 = most(d[j] * d[j], 1e-12), h = most(H, 0) / d2 + x.c.eps, t = std::sqrt(h * d2), z = y / t,
+            off = u[j] - 0.5 * s[j], v1 = 1 + x.pv[g[j]] + s[j] * s[j] / 12, right = xlog(1 - x.c.pu),
+            wrong = xlog(x.c.pu) + 0.5 * xlog(h), w1 = wrong - 0.5 * (off * off / v1 + xlog(v1)),
+            w0 = wrong + attenuated(u[j], s[j]);
+    if (home[g[j]] < 0) T = 0; // the reference says nothing about this variant, so nothing wrong either
+    for (int c = 0; c < x.G.nP; c++) {
+      const D n = 1 + x.G.phi[c] * T + (noise + x.own[g[j]]) / h, l = right - 0.5 * xlog(n);
+      to[c] = from[c] + join(l - 0.5 * (z - t) * (z - t) / n, w1) - join(l - 0.5 * z * z / n, w0);
+    }
+  }
+  // gain of extra variance in a tile (e: squared residuals) for every background size and LD-error level
+  void gain(const Tile& t, const D* e, const D* load, D T, D* sum) {
+    const int nP = x.G.nP, m = t.m;
+    buf.resize(m);
+    D* l = buf.data();
+    for (int i = 0; i < NW; i++)
+      for (int c = 0; c < nP; c++) {
+        if (!(post[c] > 1e-300)) continue;
+        const D w = size[i], phi = x.G.phi[c], T_ = T + w * dirs;
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC ivdep
+#endif
+        for (int j = 0; j < m; j++) {
+          const D V = 1 + t.own[j] + w * t.lam[j] + phi * (T_ + load[j] + w * t.lam[j]);
+          l[j] = 0.5 * (e[j] * (1 - 1 / V) - t.c[j] * xlog(V));
+        }
+        D s = 0;
+        for (int j = 0; j < m; j++) s += l[j];
+        sum[(size_t)i * nP + c] += s;
+      }
+  }
+  // Marginal evidence of the signals = what their most probable effects l explain (the rest of evidence()) - l' V^-1 l / 2 - log |M| / |N| / 2,
+  // N the noise of sampling and background at the signals, M = N + R V R: here the last two, for every background size. l = V R M^-1 u
+  bool at_signals(const int* g, int K, const D* R, const D* u, const D* v, D* Q) {
+    D R2[KM * KM], tail = 0;
+    for (int a = 0; a < K; a++) {
+      tail += 0.5 * xlog(x.pv[g[a]] / v[a]);
+      const D* ra = x.ld.row(g[a]);
+      for (int c = 0; c <= a; c++) {
+        const D* rc = x.ld.row(g[c]);
+        D t = dot(ra, rc, x.p);
+        for (const Gap& y : x.ld.gaps) t -= ra[y.j] * rc[y.j]; // the background is that of the measured variants
+        R2[a * K + c] = R2[c * K + a] = t;
+      }
+    }
+    for (int i = 0; i < NW; i++) {
+      const D w = size[i] * dirs / most((D)known, 1);
+      D N[KM * KM], M[KM * KM], I[KM * KM], q1, q2, d1, d2, q = 0;
+      for (int a = 0; a < K; a++)
+        for (int c = 0; c < K; c++) {
+          N[a * K + c] = M[a * K + c] = x.nest
+              ? R[a * K + c] * (1 + std::min(x.own[g[a]], x.own[g[c]])) + w * R2[a * K + c]
+              : R[a * K + c] + w * R2[a * K + c] + (a == c ? x.own[g[a]] : 0);
+          for (int e = 0; e < K; e++) M[a * K + c] += R[a * K + e] * v[e] * R[e * K + c];
+        }
+      D A[KM * KM];
+      std::copy(M, M + K * K, A);
+      if (!normal(K, N, u, q1, d1) || !normal(K, M, u, q2, d2) || !invert(K, A, I)) return false;
+      for (int e = 0; e < K; e++) {
+        D y = 0;
+        for (int a = 0; a < K; a++)
+          for (int c = 0; c < K; c++) y += R[e * K + a] * I[a * K + c] * u[c];
+        q += v[e] * y * y;
+      }
+      Q[i] = -0.5 * q - 0.5 * (d2 - d1) + tail;
+    }
+    return true;
+  }
+  vector<D> buf;
+  int known = 0;
+};
+
+// maximum-|r| spanning forest. Links are compared by |r| (to 1e-12), then by position, so every way of computing R gives the same
+// tree
+static inline D rank(D r) { return std::floor(std::fabs(r) * 1099511627776.0 + 0.5); }
+static inline bool ahead(D x, int i, int j, D y, int k, int l) {
+  if (x != y) return x > y;
+  const int a = std::min(i, j), b = std::min(k, l);
+  return a != b ? a < b : std::max(i, j) < std::max(k, l);
+}
+struct Forest {
+  int p;
+  vector<D> b;
+  vector<char> in;
+  vector<int> pa;
+  vector<D> re;
+  vector<int> ord;
+  explicit Forest(int p_) : p(p_), b(p_, 0), in(p_, 0), pa(p_, -1), re(p_, 0) {}
+  void offer(int j, int i, D r, D scale = 1.0) {
+    if (in[i]) return;
+    const D x = rank(r * scale);
+    if (x > 0 && (pa[i] < 0 || ahead(x, j, i, b[i], pa[i], i))) {
+      b[i] = x;
+      pa[i] = j;
+      re[i] = r;
+    }
+  }
+  int next() const {
+    int n = -1;
+    for (int i = 0; i < p; i++)
+      if (!in[i] && pa[i] >= 0 && (n < 0 || ahead(b[i], pa[i], i, b[n], pa[n], n))) n = i;
+    return n;
+  }
+  template <class F> void grow(int root, F links) {
+    int j = root, free_ = 0;
+    for (int it = 0; it < p; it++) {
+      if (j < 0) {
+        while (in[free_]) free_++;
+        j = free_;
+      }
+      in[j] = 1;
+      ord.push_back(j);
+      links(j);
+      j = next();
+    }
+  }
+};
+extern "C" {
+void* causal_block_open(int p, const D* R, const int64_t* ptr, const int* idx, const D* val, const D* X, const D* Y, int n,
+                        const int* od, const int* back, const D* sg, int one) {
+  Ref* r = new Ref{p, n, R, ptr, idx, val, X, Y, od, back, sg, one != 0, {}, {}};
+  r->init_factors();
+  return r;
+}
+void causal_block_close(void* h) { delete (Ref*)h; }
+void causal_block_scan(int p, const D* R, const int64_t* ptr, const int* idx, const D* val, D* ell, D* mx, D* diag) {
+  if (R) {
+    for (int i = 0; i < p; i++) {
+      const D* r = R + (size_t)i * p;
+      D s = 0, m = 0;
+      for (int j = 0; j < p; j++) {
+        const D x = r[j], a = std::fabs(x);
+        s += x * x;
+        if (j != i && a > m) m = a;
+      }
+      ell[i] = s;
+      mx[i] = m;
+      if (diag) diag[i] = r[i];
+    }
+    return;
+  }
+  for (int i = 0; i < p; i++) {
+    D s = 0, m = 0, d_i = 0;
+    bool has_d = false;
+    for (int64_t q = ptr[i]; q < ptr[i + 1]; q++) {
+      const D x = val[q], a = std::fabs(x);
+      s += x * x;
+      if (idx[q] == i) {
+        d_i = x;
+        has_d = true;
+      } else if (a > m)
+        m = a;
+    }
+    if (!has_d) s += 1;
+    ell[i] = s;
+    mx[i] = m;
+    if (diag) diag[i] = has_d ? d_i : 1.0;
+  }
+}
+void causal_block_tree_w(const void* h, int root, const D* own, int* pa, int* ord, D* re) {
+  const Ref& f = *(const Ref*)h;
+  const int p = f.p;
+  Forest F(p);
+  vector<D> row(p);
+  F.grow(root, [&](int j) {
+    if (f.ptr) {
+      const int a = f.od[j];
+      const D sj = f.sg[j], oj = own ? own[j] : 0.0;
+      for (int64_t q = f.ptr[a]; q < f.ptr[a + 1]; q++) {
+        const int i = f.back[f.idx[q]];
+        if (i != j) {
+          const D oi = own ? own[i] : 0.0;
+          const D sc = own ? std::sqrt((1.0 + std::min(oj, oi)) / (1.0 + std::max(oj, oi))) : 1.0;
+          F.offer(j, i, sj * f.sg[i] * f.val[q], sc);
+        }
+      }
+      return;
+    }
+    if (f.R) {
+      const int a = f.od[j];
+      const D *r = f.R + (size_t)a * p, sj = f.sg[j], oj = own ? own[j] : 0.0;
+      for (int i = 0; i < p; i++)
+        if (i != j) {
+          const D oi = own ? own[i] : 0.0;
+          const D sc = own ? std::sqrt((1.0 + std::min(oj, oi)) / (1.0 + std::max(oj, oi))) : 1.0;
+          F.offer(j, i, sj * f.sg[i] * r[f.od[i]], sc);
+        }
+      return;
+    }
+    f.fill(j, row.data());
+    const D oj = own ? own[j] : 0.0;
+    for (int i = 0; i < p; i++)
+      if (i != j) {
+        const D oi = own ? own[i] : 0.0;
+        const D sc = own ? std::sqrt((1.0 + std::min(oj, oi)) / (1.0 + std::max(oj, oi))) : 1.0;
+        F.offer(j, i, row[i], sc);
+      }
+  });
+  std::copy(F.pa.begin(), F.pa.end(), pa);
+  std::copy(F.ord.begin(), F.ord.end(), ord);
+  std::copy(F.re.begin(), F.re.end(), re);
+}
+void causal_block_tree(const void* h, int root, int* pa, int* ord, D* re) {
+  causal_block_tree_w(h, root, nullptr, pa, ord, re);
+}
+void* causal_block_chain(const Input* in, const Grids* gr, int nD, const Model* m, const D* lpw, D rate, int Kmax,
+                         uint64_t seed) {
+  if (nD < 1 || nD > DM) return nullptr;
+  return new Chain(in, gr, nD, *m, lpw, rate, Kmax, seed);
+}
+void causal_block_chain_close(void* c) { delete (Chain*)c; }
+void* causal_block_run(void* chain, int nb, int ns, D* pip, D* own, D* Kh, D* info, D* sf, D* hp, D* beta_sum, D* elbo_sum) {
+  Chain& x = *(Chain*)chain;
+  Out* o = new Out;
+  o->ptr.push_back(0);
+  x.out = o;
+  x.pip = pip;
+  x.own = own;
+  x.Kh = Kh;
+  x.info = info;
+  x.sf = sf;
+  x.hp = hp;
+  x.beta_sum = beta_sum;
+  x.elbo_sum = elbo_sum;
+  for (int it = 0; it < nb + ns; it++) x.sweep(it - nb, it >= nb);
+  return o;
+}
+void causal_block_start(void** chain, int n, int m, int nb) {
+  vector<Chain::State> own(n);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n > 1)
+#endif
+  for (int c = 0; c < n; c++) {
+    Chain& x = *(Chain*)chain[c];
+    for (int i = 0; i < m; i++) {
+      x.load(Chain::State());
+      for (int d = 0; d < x.nD && (c + i) % 2 == 0; d++)
+        if (x.c.states > 1 && x.given(d, -1)) {
+          x.t[d]->codings(x.r);
+          x.t[d]->states(x.r);
+        }
+      for (int it = 0; it < nb; it++) x.sweep(it, false);
+      Chain::State s = x.save();
+      if (s.K >= 2 && s.K <= 8 && x.nD >= 1 && x.t[0]->nest) {
+        bool improved = true;
+        while (improved && s.K >= 2) {
+          improved = false;
+          Data& d0 = *x.t[0];
+          for (int a = 0; a < s.K && !improved; a++) {
+            for (int b = a + 1; b < s.K && !improved; b++) {
+              const int ga = s.g[a], gb = s.g[b];
+              const D* ra_p = d0.ld.row(ga);
+              vector<D> ra(ra_p, ra_p + x.p);
+              const D* rb = d0.ld.row(gb);
+              if (std::fabs(ra[gb]) < 0.15) continue;
+              int best_j[6] = {0};
+              D best_sc[6] = {0};
+              int nc = 0;
+              for (int j = 0; j < x.p; j++) {
+                if (j == ga || j == gb || x.at[j]) continue;
+                const D sc = std::min(std::fabs(ra[j]), std::fabs(rb[j]));
+                if (sc < 0.25) continue;
+                if (nc == 6 && sc <= best_sc[5]) continue;
+                int pos = nc < 6 ? nc++ : 5;
+                while (pos > 0 && sc > best_sc[pos - 1]) {
+                  best_sc[pos] = best_sc[pos - 1];
+                  best_j[pos] = best_j[pos - 1];
+                  pos--;
+                }
+                best_sc[pos] = sc;
+                best_j[pos] = j;
+              }
+              for (int ci = 0; ci < nc; ci++) {
+                Chain::State cand = s;
+                cand.g[a] = best_j[ci];
+                cand.gm[a] |= cand.gm[b];
+                cand.g[b] = cand.g[cand.K - 1];
+                cand.gm[b] = cand.gm[cand.K - 1];
+                cand.K--;
+                x.load(cand);
+                const D Lc = x.density();
+                if (Lc > s.L + 1e-6) {
+                  cand.L = Lc;
+                  s = std::move(cand);
+                  improved = true;
+                  break;
+                }
+              }
+            }
+          }
+          x.load(s);
+        }
+      }
+      if (i == 0 || s.L > own[c].L) own[c] = std::move(s);
+    }
+  }
+  int b = 0;
+  for (int c = 1; c < n; c++)
+    if (own[c].L > own[b].L) b = c;
+  for (int c = 0; c < n; c++) {
+    Chain& x = *(Chain*)chain[c];
+    x.load(own[c != b && xlog(x.r.u()) > own[c].L - own[b].L ? b : c]);
+  }
+}
+D causal_block_state(void* chain, int sweeps, int* K, int* g, signed char* st) {
+  Chain& c = *(Chain*)chain;
+  Chain::State s;
+  s.K = std::max(0, std::min(*K, KM));
+  std::copy(g, g + s.K, s.g);
+  std::fill(s.gm, s.gm + s.K, 1u);
+  s.st.push_back(vector<signed char>(st, st + c.p));
+  s.level.assign(3, 0);
+  c.load(s);
+  for (int i = 0; i < sweeps; i++) c.sweep(i, false);
+  s = c.save();
+  *K = s.K;
+  std::copy(s.g, s.g + s.K, g);
+  std::copy(s.st[0].begin(), s.st[0].end(), st);
+  return s.L;
+}
+void causal_block_support(void** chain, int n, const D* post, const D* level, const D* flip, D* odds, D* share, D* count) {
+  Chain& c = *(Chain*)chain[0];
+  vector<Bulk> B;
+  B.reserve(c.nD);
+  for (int d = 0; d < c.nD; d++)
+    B.emplace_back(*c.t[d], post + (size_t)d * c.t[d]->G.nP, flip + (size_t)2 * c.p * d, level + 4 * d);
+  vector<vector<int>> order;
+  D seen[KM + 1] = {0};
+  std::fill(odds, odds + KM + 1, 0.0);
+  for (int i = 0; i < n; i++)
+    for (const Snap& S : ((Chain*)chain[i])->snaps) {
+      D e[KM] = {0}, l[KM + 1] = {0};
+      int o[KM], g[KM], at[KM];
+      bool ok = true;
+      auto acting = [&](int d) {
+        int K = 0;
+        for (int k = 0; k < S.K; k++)
+          if ((S.m[o[k]] >> d & 1) && !c.t[d]->silent(S.g[o[k]])) {
+            at[K] = k;
+            g[K++] = S.g[o[k]];
+          }
+        return K;
+      };
+      D A[KM][DM], Y[KM][DM], v0[KM][DM], w[KM][DM];
+      int nd[KM] = {0};
+      for (int k = 0; k < S.K; k++) o[k] = k;
+      for (int d = 0; d < c.nD && ok; d++) {
+        D R[KM * KM], u[KM], b[KM], v[KM], var[KM];
+        const int K = acting(d);
+        const D err = K ? B[d].lderror(g, K) : 0;
+        ok = !K || (err >= 0 && B[d].fit(g, K, err, R, u, b, v, var));
+        for (int k = 0; k < K && ok; k++) {
+          const int a = at[k], idx_d = nd[a]++;
+          e[a] += b[k] * b[k];
+          v0[a][idx_d] = c.t[d]->pv[g[k]];
+          w[a][idx_d] = v[k];
+          A[a][idx_d] = most(1 / var[k] - 1 / v[k], 0);
+          Y[a][idx_d] = b[k] / var[k];
+        }
+      }
+      std::sort(o, o + S.K, [&](int a, int b) { return e[a] != e[b] ? e[a] > e[b] : S.g[a] < S.g[b]; });
+      for (int d = 0; d < c.nD && ok; d++) {
+        D E[KM + 1];
+        const int K = acting(d);
+        if (!K) continue;
+        ok = B[d].evidence(g, K, E);
+        for (int k = 1, m = 0; k <= S.K && ok; k++) {
+          if (m < K && at[m] == k - 1) m++;
+          l[k] += E[m] - E[0];
+        }
+      }
+      if (!ok || !S.K) continue;
+      order.emplace_back();
+      D prior = 0, less = NONE, more[KM + 2];
+      for (int k = 0, ones = 0; k <= S.K; k++) {
+        if (k) {
+          const int a = o[k - 1], j = S.g[a];
+          order.back().push_back(j);
+          const D C = (S.m[a] & ONE) && nd[a] > 1 ? agree(nd[a], A[a], Y[a], v0[a], w[a], c.c.v) : 0;
+          c.share(ones, k - 1);
+          ones += S.m[a] >> 31;
+          prior += S.H[a] - c.lp + xlog((D)k) + c.sub(S.m[a], C) + (c.lpw ? c.lpw[j] : 0);
+        }
+        l[k] += prior - xlog(k + 1.0) - (k < S.K ? xlog(k + 2.0) : 0);
+      }
+      more[S.K + 1] = NONE;
+      for (int k = S.K; k >= 0; k--) more[k] = join(more[k + 1], l[k]);
+      for (int k = 1; k <= S.K; k++) {
+        less = join(less, l[k - 1]);
+        odds[k] += more[k] - less;
+        seen[k] += 1;
+      }
+    }
+  odds[0] = -NONE;
+  for (int k = 1; k <= KM; k++) odds[k] = seen[k] > 0 ? std::min(odds[k] / seen[k], odds[k - 1]) : NONE;
+  for (const vector<int>& o : order)
+    for (size_t k = 0; k < o.size(); k++) {
+      share[o[k]] += 1 / (1 + xexp(std::min(-odds[k + 1], 700.0)));
+      count[o[k]] += 1;
+    }
+}
+void causal_block_evidence(void* chain, int d, const D* post, const D* level, const D* flip, const int* g, int K, D* E) {
+  const int Kc = std::max(0, std::min(K, KM));
+  Bulk(*((Chain*)chain)->t[d], post, flip, level).evidence(g, Kc, E);
+}
+void causal_block_size(void* h, int* n) {
+  Out* o = (Out*)h;
+  n[0] = (int)o->sw.size();
+  n[1] = (int)o->idx.size();
+}
+void causal_block_take(void* h, int* sw, int* ptr, int* idx, float* val) {
+  Out* o = (Out*)h;
+  std::copy(o->sw.begin(), o->sw.end(), sw);
+  std::copy(o->ptr.begin(), o->ptr.end(), ptr);
+  std::copy(o->idx.begin(), o->idx.end(), idx);
+  std::copy(o->val.begin(), o->val.end(), val);
+  delete o;
+}
+void causal_block_match(int n, int L, const D* near, const int* sw, int* to) {
+  std::fill(to, to + n, -1);
+  for (int a = 0; a < n;) {
+    int b = a;
+    while (b < n && sw[b] == sw[a]) b++;
+    const int k = b - a;
+    vector<D> A((size_t)k * L);
+    for (int i = 0; i < k; i++)
+      for (int l = 0; l < L; l++) A[(size_t)i * L + l] = near[(size_t)(a + i) * L + l];
+    vector<char> ul(L, 0), ui(k, 0);
+    for (int t = 0; t < std::min(k, L); t++) {
+      int bi = -1, bl = -1;
+      D bm = -1;
+      for (int i = 0; i < k; i++)
+        if (!ui[i])
+          for (int l = 0; l < L; l++)
+            if (!ul[l] && A[(size_t)i * L + l] > bm) {
+              bm = A[(size_t)i * L + l];
+              bi = i;
+              bl = l;
+            }
+      if (bi < 0) break;
+      to[a + bi] = bl;
+      ui[bi] = 1;
+      ul[bl] = 1;
+    }
+    a = b;
+  }
+}
+void causal_block_subsets(int n, const D* x, D* mean, D* act) {
+  Subsets s(n);
+  *mean = s.mean(x);
+  s.act(x, act);
+}
+void causal_block_probe(const Input* in, const Grids* gr, const Model* m, const int* g, int K, const signed char* st, int ia,
+                        int ip, int iu, D* out, D* lbf) {
+  const int Kc = std::max(0, std::min(K, KM));
+  Data x(*in, *gr, *m);
+  x.take(vector<signed char>(st, st + x.p));
+  x.ia = ia;
+  x.ip = ip;
+  x.iu = iu;
+  x.cond(g, Kc);
+  x.edges();
+  out[0] = x.loglik(x.par());
+  x.weigh();
+  x.loads();
+  x.all();
+  vector<int> J(x.p);
+  for (int j = 0; j < x.p; j++) J[j] = j;
+  x.exact(J.data(), x.p);
+  std::copy(x.lbf.begin(), x.lbf.end(), lbf);
+}
+int32_t apsidal_has_openmp() {
+#ifdef _OPENMP
+  return 1;
 #else
-    return 0;
+  return 0;
 #endif
 }
 
-}  // extern "C"
+// Top-K largest-|S[r, c]| off-diagonal entries per row of a (B x p) slab S = X[a:a+B] @ X^T (exact MST candidate extraction).
+// Tie-breaks deterministically by smaller column index when |S| matches exactly.
+void causal_block_topk_slab(int B, int p, int row_off, int K, const double* S, int* out_v, double* out_w) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for (int r = 0; r < B; r++) {
+    const int u = row_off + r;
+    const double* row = S + (size_t)r * (size_t)p;
+    int* kv = out_v + (size_t)r * (size_t)K;
+    double* kw = out_w + (size_t)r * (size_t)K;
+    int cnt = 0;
+    double min_w = -1.0;
+    int min_pos = 0;
+    for (int c = 0; c < p; c++) {
+      if (c == u) continue;
+      const double w = std::abs(row[c]);
+      if (cnt < K) {
+        kv[cnt] = c;
+        kw[cnt] = w;
+        cnt++;
+        if (cnt == K) {
+          min_pos = 0;
+          min_w = kw[0];
+          for (int t = 1; t < K; t++) {
+            if (kw[t] < min_w || (kw[t] == min_w && kv[t] > kv[min_pos])) {
+              min_w = kw[t];
+              min_pos = t;
+            }
+          }
+        }
+      } else if (w > min_w || (w == min_w && c < kv[min_pos])) {
+        kv[min_pos] = c;
+        kw[min_pos] = w;
+        min_pos = 0;
+        min_w = kw[0];
+        for (int t = 1; t < K; t++) {
+          if (kw[t] < min_w || (kw[t] == min_w && kv[t] > kv[min_pos])) {
+            min_w = kw[t];
+            min_pos = t;
+          }
+        }
+      }
+    }
+    for (int t = cnt; t < K; t++) {
+      kv[t] = -1;
+      kw[t] = -1.0;
+    }
+  }
+}
+
+// Single-pass exact Boruvka outgoing-edge reducer over a (B x p) DGEMM slab for components still disconnected after top-K Kruskal.
+void causal_block_boruvka_slab(
+    int B, int p, const int* row_idx, const int* comp, const double* S, int* best_u, int* best_v, double* best_w) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+  for (int r = 0; r < B; r++) {
+    const int u = row_idx[r];
+    const int cu = comp[u];
+    const double* row = S + (size_t)r * (size_t)p;
+    double bw = -1.0;
+    int bv = -1;
+    for (int c = 0; c < p; c++) {
+      if (comp[c] == cu) continue;
+      const double w = std::abs(row[c]);
+      if (w > bw || (w == bw && (bv < 0 || c < bv))) {
+        bw = w;
+        bv = c;
+      }
+    }
+    best_u[r] = u;
+    best_v[r] = bv;
+    best_w[r] = bw;
+  }
+}
+
+// O(N) linear argmax per pre-sorted sweep group (exact replacement for np.lexsort((-x, sw))[first] in Signals.sets).
+int causal_block_closest(
+    int N, int n_groups, const int* first, const double* near, const signed char* mask, int* out_idx) {
+  int out_n = 0;
+  for (int g = 0; g < n_groups; g++) {
+    const int lo = first[g];
+    const int hi = (g + 1 < n_groups) ? first[g + 1] : N;
+    int best = -1;
+    double best_x = -2.0;
+    for (int i = lo; i < hi; i++) {
+      if (!mask[i]) continue;
+      const double x = near[i];
+      if (x > best_x) {
+        best_x = x;
+        best = i;
+      }
+    }
+    if (best >= 0) out_idx[out_n++] = best;
+  }
+  return out_n;
+}
+
+}

@@ -353,7 +353,7 @@ def link_genes(
     # 4. Chromatin accessibility-to-gene links (INTAGLIO format) with Empirical-Bayes
     #    precision-weighted fusion: specificity-normalized link strength P_tilde in [0, 1)
     #    weighted by (a) exact zero-RNG table-level cis-concordance Bayes factor v_cis
-    #    (HalfNormal(0, 1) prior) and (b) unified PIP-vs-background Bernoulli deviance
+    #    (replicate-invariant deduplicated two-sided Normal(0, 1) prior) and (b) unified PIP-vs-background Bernoulli deviance
     #    enrichment (null-centered Beta(mu_bar, 1 - mu_bar) prior with locus spatial coverage
     #    floor, smooth across all p >= 1), yielding bounded log BF = log1p(kappa * P_tilde).
     log_intaglio = np.zeros((G, p), dtype=np.float64)
@@ -386,9 +386,8 @@ def link_genes(
                 if col is not None:
                     _reject_non_real_dtype(col.dtype, f"intaglio_links {cname}")
         locus_gis: list[int] = []
-        locus_mids: list[float] = []
-        locus_widths: list[float] = []
         locus_pls: list[float] = []
+        locus_intervals: list[tuple[float, float, float]] = []
         n_rows = len(idf)
         for s0 in range(0, n_rows, _CHUNK_ROWS):
             s1 = min(n_rows, s0 + _CHUNK_ROWS)
@@ -432,9 +431,8 @@ def link_genes(
                 lo_p = st if st <= en else en
                 hi_p = en if st <= en else st
                 locus_gis.append(gi)
-                locus_mids.append(0.5 * (lo_p + hi_p))
-                locus_widths.append(max(1.0, hi_p - lo_p))
                 locus_pls.append(pl)
+                locus_intervals.append((lo_p, max(hi_p, lo_p + 1.0), pl))
                 if p > 0:
                     hit = (pos >= lo_p) & (pos <= hi_p)
                     if np.any(hit):
@@ -445,16 +443,26 @@ def link_genes(
             s_j = np.sum(np.sort(p_chr, axis=0), axis=0, keepdims=True)
             p_tilde = p_chr / (1.0 - p_chr + s_j)
 
-            # 4b. Exact zero-RNG cis-structure Bayes factor (HalfNormal(0, 1) prior) in bounded chunks
-            n_loc = len(locus_pls)
+            # 4b. Exact zero-RNG replicate-invariant two-sided cis-structure Bayes factor (Normal(0, 1) prior)
+            uniq_cis: dict[tuple[int, float, float], float] = {}
+            for gi_u, (lo_u, hi_u, pl_u) in zip(locus_gis, locus_intervals):
+                k_u = (gi_u, lo_u, hi_u)
+                prev_u = uniq_cis.get(k_u)
+                if prev_u is None or pl_u > prev_u:
+                    uniq_cis[k_u] = pl_u
+            u_items = sorted(uniq_cis.items())
+            u_gis = [k[0] for k, _ in u_items]
+            u_mids = [0.5 * (k[1] + k[2]) for k, _ in u_items]
+            u_pls = [v for _, v in u_items]
+            n_loc = len(u_pls)
             if G >= 2:
                 num_terms: list[float] = []
                 den2_terms: list[float] = []
                 for c0 in range(0, n_loc, _CHUNK_ROWS):
                     c1 = min(n_loc, c0 + _CHUNK_ROWS)
-                    mids_c = np.asarray(locus_mids[c0:c1], dtype=np.float64)
-                    pls_c = np.asarray(locus_pls[c0:c1], dtype=np.float64)
-                    gis_c = np.asarray(locus_gis[c0:c1], dtype=np.int64)
+                    mids_c = np.asarray(u_mids[c0:c1], dtype=np.float64)
+                    pls_c = np.asarray(u_pls[c0:c1], dtype=np.float64)
+                    gis_c = np.asarray(u_gis[c0:c1], dtype=np.int64)
                     ld_c, _, _ = _polymer_log_dist(mids_c)
                     mean_c = np.mean(np.sort(ld_c, axis=0), axis=0)
                     var_c = np.mean(np.sort((ld_c - mean_c[None, :]) ** 2, axis=0), axis=0)
@@ -463,14 +471,13 @@ def link_genes(
                     den2_terms.extend(((pls_c ** 2) * var_c).tolist())
                 num_cis = math.fsum(sorted(num_terms))
                 den2_cis = math.fsum(sorted(den2_terms))
-                sum_p = math.fsum(sorted(locus_pls))
-                sum_p2 = math.fsum(sorted(x * x for x in locus_pls))
+                sum_p = math.fsum(sorted(u_pls))
+                sum_p2 = math.fsum(sorted(x * x for x in u_pls))
                 n_eff = (sum_p * sum_p) / max(sum_p2, 1e-12)
                 if den2_cis > 1e-12:
                     z_cis = num_cis / math.sqrt(den2_cis)
                     arg_exp = min(500.0, 0.5 * n_eff * z_cis * z_cis / (1.0 + n_eff))
-                    cdf_val = 0.5 * math.erfc(-math.sqrt(n_eff / (1.0 + n_eff)) * z_cis / math.sqrt(2.0))
-                    bf_cis = (2.0 / math.sqrt(1.0 + n_eff)) * math.exp(arg_exp) * cdf_val
+                    bf_cis = (1.0 / math.sqrt(1.0 + n_eff)) * math.exp(arg_exp)
                     chromatin_v_cis = bf_cis / (1.0 + bf_cis)
                 else:
                     chromatin_v_cis = 0.5
@@ -478,16 +485,42 @@ def link_genes(
                 chromatin_v_cis = 0.5
 
             # 4c. Unified PIP-vs-background enrichment (smooth across p = 1 and p > 1)
-            c_j = np.max(p_tilde, axis=0)
+            c_j = np.max(p_chr, axis=0)
             n1 = math.fsum(sorted(pip.tolist()))
             n0 = math.fsum(sorted((1.0 - pip).tolist()))
             s1 = math.fsum(sorted((pip * c_j).tolist()))
             s0 = math.fsum(sorted(((1.0 - pip) * c_j).tolist()))
             span = max(float(max(pos.max(), g_hi.max()) - min(pos.min(), g_lo.min())), 2.0 * d0)
-            cov_sp = min(
-                0.95,
-                max(1e-4, math.fsum(sorted(w * pl for w, pl in zip(locus_widths, locus_pls))) / span),
-            )
+            # Exact 1D genomic interval-union integral: int max_{row r covering x} p_link(r) dx / span
+            import heapq
+            events: list[tuple[float, int, float]] = []
+            for lo_i, hi_i, pl_i in locus_intervals:
+                events.append((lo_i, 0, pl_i))
+                events.append((hi_i, 1, pl_i))
+            events.sort(key=lambda t: (t[0], t[1]))
+            active_h: list[float] = []
+            removed_h: list[float] = []
+            union_int = 0.0
+            prev_x = events[0][0]
+            ev_i = 0
+            n_ev = len(events)
+            while ev_i < n_ev:
+                cur_x = events[ev_i][0]
+                if cur_x > prev_x:
+                    while active_h and removed_h and active_h[0] == removed_h[0]:
+                        heapq.heappop(active_h)
+                        heapq.heappop(removed_h)
+                    if active_h:
+                        union_int += (-active_h[0]) * (cur_x - prev_x)
+                while ev_i < n_ev and events[ev_i][0] == cur_x:
+                    _, etype, pl_e = events[ev_i]
+                    if etype == 0:
+                        heapq.heappush(active_h, -pl_e)
+                    else:
+                        heapq.heappush(removed_h, -pl_e)
+                    ev_i += 1
+                prev_x = cur_x
+            cov_sp = min(0.95, max(1e-4, union_int / span))
             m_sp = max(1.0, span / d0)
             n_bg = max(n0, m_sp)
             s_bg = max(s0, n_bg * cov_sp)

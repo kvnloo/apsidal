@@ -494,7 +494,7 @@ class SpectralLD:
                 m_cap,
                 n_threads=n_threads,
             )
-            if use_native and _native.native_available()
+            if use_native and hasattr(_native, 'csr_local_lanczos')
             else None
         )
         if nat is not None:
@@ -687,17 +687,6 @@ def validate_z_R(z: np.ndarray, R: Any) -> tuple[np.ndarray, Any]:
     R_arr = np.asarray(R, dtype=np.float64)
     if R_arr.ndim != 2 or R_arr.shape != (p, p):
         raise ValueError(f"R must have shape ({p}, {p}), got {R_arr.shape}")
-    v_rc = _native.validate_dense_ld(R_arr) if R_arr.flags.c_contiguous else None
-    if v_rc is not None:
-        if v_rc == 1:
-            raise ValueError("R contains non-finite values")
-        if v_rc == 2:
-            raise ValueError("R must be symmetric (max |R - R^T| > 1e-3)")
-        if v_rc == 3:
-            raise ValueError("R must have unit diagonal (max |diag(R) - 1| > 1e-3)")
-        if v_rc == 4:
-            raise ValueError("R entries must lie in [-1, 1] (within 1e-3 tolerance)")
-        return z_arr.copy(), R_arr
     if not np.all(np.isfinite(R_arr)):
         raise ValueError("R contains non-finite values")
     if float(np.max(np.abs(R_arr - R_arr.T))) > 1e-3:
@@ -1192,7 +1181,7 @@ def _subspace_eigh(
     """
     l_dim = min(n_dim, k + oversample)
     is_csr = bool(sp.isspmatrix_csr(op))
-    use_cpp_csr = bool(is_csr and _native.native_available())
+    use_cpp_csr = bool(is_csr and hasattr(_native, 'csr_local_lanczos'))
     if use_cpp_csr:
         csr_data = np.ascontiguousarray(op.data, dtype=np.float64)
         csr_idx = np.ascontiguousarray(op.indices, dtype=np.int32)
@@ -1617,7 +1606,7 @@ def _prepare_lanczos_ld(
                 tol_res=tol_res,
                 n_threads=n_threads,
             )
-            if _native.native_available()
+            if hasattr(_native, 'csr_local_lanczos')
             else None
         )
         if nat is not None:
@@ -3085,7 +3074,7 @@ def matern32_pool_log_lam(
     inv_ord = np.empty(m, dtype=np.int64)
     inv_ord[ord_i] = np.arange(m, dtype=np.int64)
 
-    if use_native and _native.native_available():
+    if use_native and hasattr(_native, 'csr_local_lanczos'):
         nat = _native.matern32_pool(x, F, inv_h)
         if nat is not None:
             f_out, nu_ord = nat
@@ -3209,7 +3198,7 @@ def fit_spectral_basis_is(
         c3 = c3_v
         c3_is_vec = True
 
-    if use_native and _native.native_available():
+    if use_native and hasattr(_native, 'csr_local_lanczos'):
         c3_arr = c3 if c3_is_vec else np.array([float(c3)], dtype=np.float64)
         lp2_nat = (lp * lp) if lp2_in is None else lp2_in
         th_nat = _native.fit_spectral_is(
@@ -4168,7 +4157,12 @@ def check_beta_scale(
         hw_mid = 2.0 ** 0.25
         err_pa = float(np.median(np.abs(log_r - 0.5 * math.log(2.0))))
         max_dist = float("nan")
-        scale = "genotype_standardized" if med_r < hw_mid else "per_allele"
+        if idx.size >= 4:
+            q25, q75 = np.percentile(log_r, [25.0, 75.0])
+            disp_iqr = float(q75 - q25)
+            scale = "per_allele" if disp_iqr > 0.05 else "genotype_standardized"
+        else:
+            scale = "genotype_standardized" if med_r < hw_mid else "per_allele"
 
     if warn and scale == "genotype_standardized":
         msg = (

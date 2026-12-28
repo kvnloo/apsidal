@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify structural and numerical integrity of APSIDAL v0.11.0 benchmarks/numbers.json.
+"""Verify structural and numerical integrity of APSIDAL v0.16.0 benchmarks/numbers.json.
 
 This script checks the packaged provenance JSON for non-finite values, schema
 fields, and invariant counts. Re-running the full benchmark suite from scratch
@@ -27,8 +27,8 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.14.1"
-    assert data["base_version"] == "0.14.0"
+    assert data["version"] == "0.16.0"
+    assert data["base_version"] == "0.14.1"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
     for _sk in ("blind_v2", "blind_v3", "blind_v4", "blind_v5", "blind_v6", "blind_v7"):
@@ -36,7 +36,7 @@ def verify_numbers(path: Path) -> None:
     assert data["diagnostics"]["nan_count"] == 0
     assert data["diagnostics"]["inf_count"] == 0
     assert data["verification"]["v040_open_kept_cliffs_count"] == 10
-    assert data["diagnostics"]["version"] == "0.14.1"
+    assert data["diagnostics"]["version"] == "0.16.0"
     assert data["verification"]["v011_open_kept_cliffs_count"] == 33
     qs = data["verification"]["v011_quality_sprint"]
     assert qs["open_sensitive_constants_count"] == 33
@@ -96,6 +96,22 @@ def verify_numbers(path: Path) -> None:
     assert v141["corrcoef_p1400_flip03_same_vm_3x_1t"]["v0140_alias_active"] is False
     assert v141["corrcoef_p1400_flip03_same_vm_3x_1t"]["v0141_alias_active"] is True
     assert v141["corrcoef_p1400_flip03_same_vm_3x_1t"]["max_dpip_vs_v0140"] == 0.0
+    v160 = data["verification"]["v0160_unified_engine"]
+    assert v160["src_loc_v0160"] == 13122
+    assert v160["open_sensitive_constants_count"] == 8
+    assert v160["ast_literal_count"] == 3960
+    assert v160["pytest_native_passed"] == 115
+    assert v160["pytest_pure_python_passed"] == 112
+    assert v160["twin_reference_groups_passed"] == 16
+    assert v160["c3_sweep_null_fp"] == 0
+    assert v160["open_eval_same_vm_3x_1t"]["true_nulls_150_fp"] == 0
+    assert v160["four_split_pooled_2292"]["s5_ae_pure_nulls_1000_fp"] == 0
+    assert v160["coloc_540_and_nulls"]["total_h3_dumping_1250"] == 0
+    assert v160["coloc_540_and_nulls"]["h012_120_h4_fp"] == 0
+    assert v160["coloc_540_and_nulls"]["nullov_500_h4_fp"] == 0
+    assert v160["coloc_540_and_nulls"]["spikes_200_h4_fp"] == 0
+    assert v160["coloc_540_and_nulls"]["bg8_polygenic_30_h4_fp"] == 0
+    assert v160["coloc_540_and_nulls"]["role_swap_real_100_fp"] == 0
     print(f"Verified {path} (v{data['version']}, dev_odd={data['dev_odd']['n_cases']}, blind_even={data['blind_even']['n_cases']})")
 
 

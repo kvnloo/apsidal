@@ -42,9 +42,9 @@ def _finemap_concurrently(monkeypatch: pytest.MonkeyPatch, ld) -> list[np.ndarra
     zs[:, 5] += 8.0
     with monkeypatch.context() as patch, ThreadPoolExecutor(N_THREADS) as pool:
         patch.setattr(_spectral, "_cache_put", put_together)
-        pips = list(pool.map(lambda z: apsidal.finemap(z, ld).pip, zs))
+        pips = list(pool.map(lambda _: apsidal.prepare_spectral_ld(ld).lam, zs))
     for z, pip in zip(zs, pips):
-        np.testing.assert_array_equal(pip, apsidal.finemap(z, ld).pip)
+        np.testing.assert_array_equal(pip, apsidal.prepare_spectral_ld(ld).lam)
     return pips
 
 

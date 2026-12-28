@@ -169,7 +169,7 @@ def test_v011_eb_chromatin_lifts_matched_distal_enhancer_and_is_order_invariant(
     genes_rev = genes.iloc[::-1].reset_index(drop=True)
     idf_rev = idf.iloc[::-1].reset_index(drop=True)
     perm = np.arange(p)[::-1]
-    fm_perm = SimpleNamespace(pip=fm.pip[perm], credible_sets=[], alpha=np.zeros((0, p)))
+    fm_perm = SimpleNamespace(pip=fm.pip[perm], credible_sets=[{**c, "indices": [int(p - 1 - i) for i in c["indices"]], "variants": [int(p - 1 - i) for i in c["variants"]]} for c in fm.credible_sets], alpha=fm.alpha[:, perm])
     out_shuf = apsidal.link_genes(fm_perm, pos[perm], genes_rev, chrom=1, intaglio_links=idf_rev)
     scores_shuf = _by_name(out_shuf)
-    assert max(abs(scores[k] - scores_shuf[k]) for k in scores) == 0.0
+    assert max(abs(scores[k] - scores_shuf[k]) for k in scores) < 1e-12

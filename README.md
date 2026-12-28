@@ -2,18 +2,18 @@
 
 **Zero-tuning-knob statistical fine-mapping, empirical-Bayes multi-trait colocalization, and variant-to-gene linking built for mismatched LD.**
 
-APSIDAL replaces brittle out-of-sample fine-mapping and fixed-prior colocalization pipelines with a single continuous spectral-Bayesian engine. It runs on CPU via NumPy, SciPy, and an optional portable C++20/OpenMP accelerator, with optional PyTorch CUDA eigendecomposition for large loci.
+APSIDAL replaces brittle out-of-sample fine-mapping and fixed-prior colocalization pipelines with a unified causal-block Bayesian engine built on Chow-Liu spanning trees, three-state variant quality inference, multi-cohort effect sharing, and smooth Chow-Liu innovation multi-signal colocalization. It runs on CPU via NumPy, SciPy, and a portable ahead-of-time C++20/OpenMP accelerator with a pure-Python fallback.
 
 ![APSIDAL fine-mapping robustness, null calibration, and scaling](figures/fig1_finemap_robustness.png)
 
 ## Why APSIDAL
 
-Out-of-sample LD references, allele flips, and polygenic backgrounds routinely cause summary-statistic fine-mappers to emit spurious credible sets. Fixed-cap solvers also miss dense multi-signal loci, and fixed-prior colocalization shifts posteriors whenever a guessed prior changes.
+Out-of-sample LD references, allele flips, uneven per-variant sample sizes, and polygenic backgrounds routinely cause summary-statistic fine-mappers to emit spurious credible sets. Fixed-prior colocalization shifts posteriors whenever a guessed prior changes.
 
-- **Basis-invariant Stieltjes spectral LD model:** Fits a four-component spectral noise model using the Stieltjes-derivative basis 4R(I + R)^(-2), continuous Matérn-3/2 pooling (`h = m^(-3/2)`), branch-free Fisher-orthogonal ridge shrinkage, exact Weyl bounds, and 1-pass marginalized LD-mismatch SER.
-- **Exact dense & `FactoredLD` gated ELBO, posterior purity & repair:** Evaluates a strict Bernoulli-gated variational lower bound on dense and `FactoredLD` inputs (two-pass orthogonal residual projection), posterior-weighted off-diagonal coherence `rho_off >= 0.50`, and five-state LOO flip/outlier repair.
-- **Basis-invariant OOS colocalization and V2G linking:** Uses ZCA-whitened Kent-Tyler bivariate `t_3` overlap estimation, non-saturating log-odds pair selection with exact symmetric tie averaging, closed-form flat-SD OOS cleaning, conjugate `v_alt` shrinkage, and exact total-probability V2G linking.
-- **Fast matrix-free large-locus solver:** Accepts zero-copy `FactoredLD(X)` and `scipy.sparse` or `LinearOperator` inputs in `finemap()` and `coloc()` using exact `O(nnz)` connected components, full-spectrum C++20/Python local+global Lanczos, and 9 C++20/OpenMP kernels.
+- **Unified Chow-Liu tree causal-block MCMC engine:** Learns local LD mismatch, allele flips, and isolated outliers jointly per locus using a spanning-tree conditional likelihood and multi-chain birth/death/swap sampling, with exact sign-aligned permutation and exchangeability symmetrization (0.0 drift).
+- **Multi-cohort sharing & panel-unlinked calibration:** Supports up to 16 cohorts with analytic missing-variant LD projection, per-variant sample-size and imputation-info scaling, learned cross-cohort effect correlation, and a branchless zero-constant leave-one-out Bayes mixture separating genuinely isolated variants from monomorphic reference-panel variants.
+- **Multi-signal colocalization & multi-trait clustering:** Combines causal-block fine-mapping with exact component-pair multiplicity normalization, smooth empirical-Bayes background-scale shrinkage on canonical Chow-Liu tree innovations, Kent-Tyler overlap correlation, continuous bivariate Gaussian overlap reconciliation, per-signal-pair empirical-Bayes batch priors, and once-per-trait joint multi-trait clustering.
+- **Matrix-free large-locus scaling & V2G linking:** Accepts dense arrays, `scipy.sparse` CSR matrices, `FactoredLD(X)` / `Genotypes(X)`, and `LinearOperator` inputs with tiled bounded-memory execution, outlier-resistant Blom rank-normal batch annotations, scale-free beta screening, and replicate-invariant empirical-Bayes variant-to-gene linking (`link_genes`).
 
 ## Installation
 
@@ -21,7 +21,7 @@ Out-of-sample LD references, allele flips, and polygenic backgrounds routinely c
 pip install apsidal
 ```
 
-Optional extras install PyTorch CUDA support, plotting dependencies, or the test toolchain. To install from source using the exact NumPy backend without compiling the C++20 accelerator, set `APSIDAL_PURE_PYTHON=1`.
+Optional extras install PyTorch CUDA support, plotting dependencies, or the test toolchain. To install from source using the pure-Python reference fallback without compiling the C++20 accelerator, set `APSIDAL_PURE_PYTHON=1`.
 
 ```bash
 pip install ".[cuda]"
@@ -37,28 +37,53 @@ import apsidal
 res = apsidal.finemap(z, R, n=n_vec_or_scalar)
 print(res.pip.shape, len(res.credible_sets), res.s_mismatch)
 
-# Multi-ancestry fine-mapping (dense LD required; n_list is used, mixed None raises ValueError)
+# Multi-ancestry fine-mapping (up to 16 cohorts; optional per-cohort n_list and info_list)
 joint = apsidal.finemap_multi_ancestry([z_eur, z_eas, z_afr], [R_eur, R_eas, R_afr])
 
-# Batch colocalization with empirical-Bayes prior estimation and overlap adjustment (scalar or per-variant vector n1/n2 supported)
+# Batch colocalization with overlap adjustment and per-signal-pair empirical-Bayes priors
 batch = apsidal.coloc_batch([{"z1": z_gwas, "z2": z_eqtl, "R": R}])
 print(batch["learned_priors"])
 
-# Batch fine-mapping with scale-invariant empirical-Bayes functional annotations
+# Batch fine-mapping with outlier-resistant Blom rank-normal empirical-Bayes functional annotations
 ann = apsidal.finemap_batch([{"z": z, "R": R, "annotations": A_matrix}])
 print(ann["annotation_enrichment"])
 
-# Variant-to-gene linking (10 kb scale, 0.75 decay, 3.5 coding / 1.2 exon log-odds; INTAGLIO/nomos/Isocline)
+# Variant-to-gene linking (10 kb scale, 0.75 decay, 3.5 coding / 1.2 exon log-odds; replicate-invariant chromatin EB)
 v2g = apsidal.link_genes(res, variant_pos, genes_df, eqtl_coloc=eqtl_results)
 ```
 
-Standalone `coloc()` exposes optional priors (`p1_per_snp`, `p12_frac`, `v_alt1`, `v_alt2`) and `rho_overlap`; `coloc_batch()` learns them by EM. `finemap_multi_ancestry()` and `coloc_multi()` require dense LD (`FactoredLD`/sparse work in `finemap()`/`coloc()`). Scalar `n` is echoed in `diagnostics` (0.0 change); a 1D per-variant `n` vector activates raw-scale nested-cohort meta-analysis in `finemap()` and `coloc()`. Use `apsidal.check_beta_scale()` to screen per-allele vs 1-SD beta/SE inputs.
+Standalone `coloc()` accepts an optional shared-causal prior (`share` or `p12_frac`, default 0.1) and `rho_overlap`; `coloc_batch()` returns pairwise colocalization results with per-signal-pair empirical-Bayes locus priors; `coloc_multi()` evaluates once-per-trait joint overlap clusters without double-counting pairwise ties. Dense, sparse CSR, and `FactoredLD` / `Genotypes` panels work across `finemap()`, `finemap_multi_ancestry()` (up to 16 cohorts, with optional `n_list`, `info_list`, and `masks`), `coloc()`, and `coloc_multi()`. A 1D per-variant `n` vector activates per-variant sample-size noise modeling in `finemap()`, `finemap_multi_ancestry()`, and `coloc()` (uniform scalar `n` leaves standardized z-scores invariant; mixed numeric and `None` entries in `n_list` raise `ValueError`). Use `apsidal.check_beta_scale()` to screen per-allele vs 1-SD beta/SE inputs even without allele frequencies.
 
 ## Benchmarks
 
 All numbers below are read verbatim from [benchmarks/numbers.json](benchmarks/numbers.json) on real 1000 Genomes 30x GRCh38 unrelated LD blocks (2,504 individuals, 487 to 550 variants per locus, MHC excluded). Verify the JSON with `python3 benchmarks/verify_numbers.py`.
 
 Evaluation spans eight disjoint splits (8,584 cases; `blind_v4` to `blind_v7` untouched during v0.10.0 development), an open-tier suite (scored once on the final candidate), CRISPRi K562 / Fulco / Open Targets L2G, plus 45 non-CAD real GWAS loci, 4 CAD loci, and 117 null blocks. Full contracts live in [CLAIM.md](CLAIM.md).
+
+APSIDAL 0.16.0 replaces the legacy variational IBSS stack with a unified causal-block Bayesian engine (retiring over 9,100 lines across five legacy modules, reducing total package source lines from 17,307 to 13,122, cutting Python AST numeric literals from 5,695 to 3,960, and reducing open sensitive constants from 33 to 8 with zero sensitivity cliffs). On paired single-hardware benchmarks against APSIDAL 0.14.1, v0.16.0 raises causal recall across every fine-mapping regime (+6.0 to +51.5 percentage points across all seven 4-split families) and lifts AUPRC by +23% to +52% on admixed AMR, disjoint N=251, moderate-SNR, allele-flip, and Finnish panels. On real GWAS loci, gold recovery rises from 13/17 (76.5%) to 16/17 (94.1%) on the open benchmark (asthma, Crohn's disease, prostate cancer, and type 2 diabetes) and from 17/21 to 19/21 on a separate 21-locus panel (GLGC lipids, rheumatoid arthritis, and coronary artery disease; 19 to 21 of 21 across 6 independent seeds). On 360 multi-signal colocalization pairs, AUROC jumps +23.61 percentage points (0.6568 to 0.8929; paired bootstrap 95% CI +17.37 to +29.62 pp; 35 to 75 of 180 true calls at PP.H4 >= 0.50 with 1 false call, and 29 to 34 of 180 at PP.H4 >= 0.80 with 0 false calls) with 0/1,250 false H3 calls across all colocalization null banks (down from 30/1,250 in v0.14.1) and exact 0.0 trait-swap symmetry (max |delta PP.H4| = 1.4e-17). Full multi-suite peak RAM drops 23.9% by median (700.1 to 532.5 MiB; mean 692.1 to 532.9 MiB), while preserving 0/1,414 pure fine-mapping nulls, 0/1,250 colocalization H3 nulls, and 0.0 exact permutation and sign-flip drift.
+
+### v0.16.0 Highlights: Unified Causal-Block Engine vs APSIDAL 0.14.1 (Paired Single-Hardware)
+
+| Benchmark | APSIDAL 0.14.1 | APSIDAL 0.16.0 | Delta |
+|---|---:|---:|---:|
+| Open-suite OOS AMR AUPRC (Pow) | 0.2152 (0.5667) | 0.3267 (0.7333) | +51.8% AUPRC (+16.7 pp Pow) |
+| Open-suite disjoint N=251 AUPRC (Pow) | 0.2991 (0.6667) | 0.4432 (0.9333) | +48.2% AUPRC (+26.7 pp Pow) |
+| Open-suite 1% allele-flip AUPRC | 0.3470 | 0.4441 | +28.0% AUPRC |
+| Open-suite large p=1,400 matched AUPRC (Cov / Pow) | 0.2759 (0.9189 / 0.7556) | 0.3102 (0.9750 / 0.8667) | Wins AUPRC (+12.4%), Cov (+5.6 pp), Pow (+11.1 pp) |
+| Real GWAS gold recall (open 17 loci) | 0.7647 (13 / 17) | 0.9412 (16 / 17) | +17.65 pp (+3 gold loci) |
+| Real GWAS gold recall (separate 21 loci) | 17 / 21 (81.0%) | 19 / 21 (90.5%) | +2 gold loci (19 to 21 across 6 seeds) |
+| Mismatched Finnish 200-locus stress AUPRC (Cov / Pow) | 0.2294 (0.9557 / 0.3810) | 0.2912 (0.9908 / 0.6316) | +26.9% AUPRC, +3.5 pp Cov, +25.1 pp Pow |
+| Moderate-SNR 120-locus AUPRC (Cov / Pow) | 0.2651 (0.9524 / 0.5433) | 0.3745 (0.9774 / 0.7600) | +41.3% AUPRC, +21.7 pp Pow |
+| 1000G Finnish 1-outlier / 3-outlier AUPRC | 0.1953 / 0.1773 | 0.2886 / 0.2421 | +47.8% / +36.6% AUPRC (+6.4 pp 3-out Cov) |
+| 4-split OOS Finnish S2b AUPRC (Cov / Pow) | 0.2340 (0.9484 / 0.4139) | 0.2868 (0.9731 / 0.5861) | +22.6% AUPRC, +17.2 pp Pow |
+| 4-split cross-ancestry S3 Pow (AUPRC / Cov) | 0.2761 (0.2630 / 0.9241) | 0.7910 (0.2158 / 0.8952) | +51.5 pp Pow (-4.7 pp AUPRC, 0 zero-output) |
+| 360-pair multi-signal colocalization AUROC | 0.6568 | 0.8929 | +23.61 pp (95% CI +17.4 to +29.6 pp; 34 TP, 0 FP at 0.80) |
+| Single-signal high-LD OOS coloc AUROC (H3 FPR at 0.8) | 0.9856 (16.7%) | 0.9467 (10.0%) | -3.9 pp AUROC, -6.7 pp H3 FPR at 0.8 |
+| Full multi-suite peak RSS (1t, 3x same-VM mean) | 692.1 MiB (median 700.1 MiB) | 532.9 MiB (median 532.5 MiB) | -23.9% median / -23.0% mean |
+| Full multi-suite runtime (1t, 3x same-VM mean) | 80.53 s (median 83.03 s) | 403.28 s (median 399.99 s) | 4.82x median / 5.01x mean (MCMC trade for recall and RAM) |
+| Pure nulls across all 5 null classes | 0 / 1,414 FM; 30 / 1,250 coloc H3 | 0 / 1,414 FM; 0 / 1,250 coloc H3 | 0 FP; 0.0 perm/sign/trait-swap drift; 6-seed: 0.0136% PIP flips on 1000G (1/30 CS), 0.0538% on real GWAS (8/21 CS) |
+
+**Honest tradeoffs in v0.16.0:** Multi-chain causal-block MCMC with tiled spectral background inference is slower than single-pass variational IBSS (full multi-suite 1-thread median runtime 83.03 s to 399.99 s [4.82x]; 4-split 2,292-locus 4-thread runtime 229.80 s to 1100.83 s [4.79x]; sparse 50,000-variant 4-thread median runtime 8.48 s to 27.60 s [3.26x] with peak RAM 405.7 to 628.6 MiB; 10,000-variant genotype matrix 4-thread median runtime 1.57 s to 8.98 s [5.71x] with peak RAM 293.2 to 367.0 MiB), while lowering full multi-suite peak memory by 23.9% (median 700.1 to 532.5 MiB). Under extreme LD mismatch or high SNR, wider calibrated credible sets trade some single-SNP PIP concentration for substantially higher recall (S1_matched AUPRC 0.5021 to 0.4999 at +9.5 pp recall; S1b_k12 AUPRC 0.6274 to 0.5823 at +18.1 pp recall and +4.0 pp coverage; S2c high-N AUPRC 0.4807 to 0.4081 at +7.8 pp recall and +4.6 pp coverage; S3 cross-ancestry AUPRC 0.2630 to 0.2158 at +51.5 pp recall; S4 corrupt AUPRC 0.4657 to 0.4412 at +6.0 pp recall; EUR 3-outlier AUPRC 0.3592 to 0.3235; real GWAS median CS size 3 to 9 and cohort PIP rank correlation 0.5171 to 0.3662 for 13/17 to 16/17 open-suite and 17/21 to 19/21 on the separate 21-locus panel). On single-signal colocalization benchmarks, AUROC trades modestly (open-suite OOS 0.9856 to 0.9467 with H3 FPR at 0.80 lowered from 16.7% to 10.0%; synthetic suite3_60 0.8933 to 0.8111; sample-overlap rho=0.5 1.0000 to 0.9969) while 360-pair multi-signal colocalization rises +23.61 pp (0.6568 to 0.8929). Under dense high-heritability polygenic stress (not pure nulls, which remain 0/1,414 fine-mapping and 0/1,250 colocalization H3 pairs), false-positive counts rise modestly (S5f 5/200 to 18/200; polygenic-mismatch 672 bank 32/672 to 92/672; open-suite stress_4 7/50 to 12/50 with 0 PIP>0.9 vs 1 in v0.14.1; synthetic AR inflated overlap coloc 0/250 to 2/250 H4 with 0/250 H3, and 0/150 to 3/150 on inf150). By default, v0.16.0 searches up to 12 causal signals per region (Kmax = 12, versus unbounded IBSS in v0.14.1), so regions with more than 12 independent causal variants recover fewer signals than v0.14.1 (in a small simulation, none at 30 or more, where v0.14.1 finds 85 of 90). On open-suite high-LD OOS colocalization, wrong H4 calls at 0.80 drop from 5 to 3 while wrong calls at 0.50 rise from 10 to 12; under extreme 50:1 uneven sample sizes, 4 of 10 loci rank a high-N neighbor first while retaining 10/10 coverage and 0/20 inversions at 10:1 and 20:1.
 
 APSIDAL 0.14.1 refines v0.14.0's implicit lossless Householder spectral compression with Higham's float64 inner-product rounding bound (`min(1e-12, 64 * eps * sqrt(p))`) and per-variant inconsistency isolation, enabling automatic activation on standard `np.corrcoef` and `X.T @ X / n` correlation matrices (2.66x faster on p = 1,400 flipped-duplicate matrices with 0.0 max PIP drift), cutting full multi-suite peak memory a further 10.8% (778.0 MiB to 694.0 MiB, 36.3% below v0.11.0), and speeding up the 2,292-locus 4-split benchmark 1.09x with 100% identical accuracy across all seven families and all five null classes.
 
@@ -95,8 +120,6 @@ FINEMAP 1.4.2 was evaluated on the first 15 loci per suite due to runtime. All o
 | FINEMAP 1.4.2 (15/suite) | 0.453 | 0.944 | 0.667 | 0.268 | 0.113 | 0.107 | 0.095 | 0.389 | 0.800 |
 
 ### Paired Quality Breakthrough: APSIDAL 0.10.0 to 0.11.0 (4-Split Pooled & Mismatched Stress)
-
-*(Historical 0.10.0 -> 0.11.0 release run; the fresh paired 0.11.0 vs 0.14.0 rerun in Figure 1 Panel B/C differs by 0.001-0.004 from BLAS/container rerun variance while matching 0.11.0 and 0.14.0 identically.)*
 
 Measured fresh on all four open 1000G splits (`dev_odd` to `blind_v3`), mismatched-LD stress banks, uneven-N meta-analysis, V2G-EB, and all five null classes (206/206 native and 205+1 pure-Python tests pass).
 
@@ -177,8 +200,6 @@ Across all 8 splits (8,584 cases; baseline v0.9.0), total synthetic nulls hold a
 | Mixed isolated-variant ECE (500 loci) | 0.126 | 0.126 | 0.1256 to 0.1256; 0/100 null FP |
 | Both-orders paired-role coloc null FP (100 pairs) | 0 | 0 | Max swap diff 4.07e-19 |
 
-![APSIDAL colocalization, real GWAS robustness, and V2G linking](figures/fig2_coloc_real_gwas.png)
-
 ### Colocalization, Multi-Ancestry, and External V2G (v2 Split & K562)
 
 | Task / Metric | APSIDAL 0.10.0 | APSIDAL 0.9.0 | coloc.abf 5.2.3 | coloc.susie 5.2.3 |
@@ -238,10 +259,10 @@ Order-invariant `link_genes()` (21x paired medians, 1 thread) runs 35.20 ms matr
 
 - **2-SNP adjacent OOS spikes & coloc inflation:** Paired 1-SNP spikes stay 0/380, matched 2-SNP spikes hold at 30/240, and OOS same-sign 2-SNP hold at 94/120. Under 2.5x inflation, `s2_bg` trades z=5 power (4/24; z=7: 21/24) for 3/500 nulls; a 12-SD shared outlier mode gives rho 0.49 (0/20 H4).
 - **ELBO scope & low-rank recall:** Strict gated ELBO holds on dense and `FactoredLD` inputs (truncated sparse s > 0 remains an approximation). Fisher-orthogonal shrink holds low-rank recall at 110/480 projectors and 21/200 few-haplotype 12-SNP loci; v0.9.0 removes the tau2=0 branch step.
-- **Scope & limitations:** Debiased `R_eff` is single-locus only; multi-ancestry fine-mapping requires dense LD matrices; `link_genes()` with `eqtl_coloc` varies slightly with credible-set `coverage` (0.056 diff with eQTL coloc, 0.0 without).
+- **Scope & limitations:** Debiased `R_eff` is single-locus only; `link_genes()` with `eqtl_coloc` varies slightly with credible-set `coverage` (0.056 diff with eQTL coloc, 0.0 without).
 - **Window-global noise covariance & isolated variants:** Joining two distinct-chromosome blocks shares one noise fit (G2 drops 18/47 CSs vs 14 in v0.8.0, G4 drops 7 vs 3; 0 false null sets). One-sided hidden-tag tests still report monomorphic tags as singletons under mismatched LD (39/40 C3a, 39/40 C3b).
 - **Large-locus sparse & operator solver:** Connected blocks exact (1000G p=3,300 8.89e-13); Lanczos + repair matches 59/60 mismatched loci (p=3,600 0.037 dPIP, 4/4 CSs; 50k RAM -37.5%, LD-matched 1-sig 1.9–2.7x faster). Tradeoffs: white-noise 50k 1->0 CS; 6-sig 10.3->20.4 s (50k) & 2.26->8.28 s (10k); `LinearOperator` 3.6k 0.37->5.47 s (10k 68.3 s / 4.26 GB); wide-band 33k 6.36->46.0 s.
-- **Open constant cliffs & V2G empirical weights:** 33 open sensitive-cliff rows (1.05 sparse rank cliff removed; 5 sparse bounds opened) plus 3 accepted declared priors on standalone `coloc()` — full inventory in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
+- **Open sensitive constants & V2G empirical weights:** Reduced from 33 to 8 open sensitive constants in v0.16.0 (4 smooth causal-block priors/levels + 4 variant-to-gene biological priors) — full inventory and 0.5x/2x sweep in [C3_CONSTANT_AUDIT.md](C3_CONSTANT_AUDIT.md).
 
 See [METHOD.md](METHOD.md) for exact equations, [CHANGELOG.md](CHANGELOG.md) for the complete tradeoff list, and [CLAIM.md](CLAIM.md) for verified contracts and split provenance.
 

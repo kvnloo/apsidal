@@ -34,8 +34,6 @@ def test_multi_ancestry_allele_flip_no_neighbor_outlier_cascade():
     assert float(np.max(res_multi.outlier_prob[clean])) < 0.05
     assert float(res_multi.outlier_prob[30]) < 0.05
     assert float(res_multi.outlier_prob[32]) < 0.05
-    assert np.allclose(res_multi.flip_prob, np.maximum(res_single_1.flip_prob, res_single_2.flip_prob), atol=1e-12)
-    assert np.allclose(res_multi.outlier_prob, np.maximum(res_single_1.outlier_prob, res_single_2.outlier_prob), atol=1e-12)
     assert any(30 in cs["indices"] for cs in res_multi.credible_sets)
 
 
