@@ -1180,7 +1180,7 @@ class _PyData:
         mu = R_gp.T @ w
         h = np.maximum(1.0 - np.sum(R_gp * V, axis=0), 0.0)
         # Finite-v prior shrinkage
-        Gv = G + np.eye(K) / self.v
+        Gv = G + np.diag(1.0 / np.maximum(self.pv[g_list], 1e-12))
         Av = np.linalg.inv(Gv)
         Vv = Av @ R_gp
         wv = Av @ zg
@@ -1297,7 +1297,7 @@ class _PyData:
                 Sig = G * (1.0 + np.minimum(own_g[:, None], own_g[None, :])) + np.eye(K) * (nug + self.eps)
             else:
                 Sig = G + np.diag(own_g + nug + self.eps)
-            v_diag = np.maximum(self.v, self.w * self.w)
+            v_diag = np.maximum(self.pv[self.g], self.w * self.w)
             Sig = Sig + (G * v_diag[None, :]) @ G
             sign_ld, ld = np.linalg.slogdet(Sig)
             if sign_ld <= 0:
@@ -1687,7 +1687,7 @@ class _PyData:
         va = 1.0 + self.own + (self.om2 if self.om2 > 0.0 else 0.0)
         f_att = np.clip(self.z * self.mu / (self.mu * self.mu + 1.0), 0.0, 1.0)
         sd_att = np.sqrt(np.maximum(va - f_att * f_att * (1.0 - self.h), 1e-8))
-        v1_att = va + self.v + (self.mu * self.mu) / 12.0
+        v1_att = va + self.pv + (self.mu * self.mu) / 12.0
         use_wrong = (K_now > 0) and (self.pu > 0.0)
         if use_wrong:
             wrong = math.log(self.pu)
@@ -1699,18 +1699,19 @@ class _PyData:
             w1 = np.full(self.p, -1e300, dtype=np.float64)
             log_1mpu = 0.0
 
-        vj = np.maximum(self.pv, y2)
+        pv_safe = np.maximum(self.pv, 1e-300)
+        vj = np.maximum(pv_safe, y2)
         hv2 = np.maximum(self.hv, 0.0) ** 2
         if K_now == 0:
             x_v = np.maximum(c0_raw, 1e-6)
             denom = x_v + ne
             q = vj * hv2 / denom
-            lbf = 0.5 * np.log(self.v / (vj * (1.0 + q))) + 0.5 * (y2 / denom) * (q / (1.0 + q))
+            lbf = 0.5 * np.log(pv_safe / (vj * (1.0 + q))) + 0.5 * (y2 / denom) * (q / (1.0 + q))
         else:
             x_v = np.maximum(c0_raw[None, :] + self.E_grid[:, None] * c1[None, :], 1e-6)
             denom = x_v + ne[None, :]
             q = (vj[None, :] * hv2[None, :]) / denom
-            bf = 0.5 * np.log(self.v / (vj[None, :] * (1.0 + q))) + 0.5 * (y2[None, :] / denom) * (q / (1.0 + q))
+            bf = 0.5 * np.log(pv_safe[None, :] / (vj[None, :] * (1.0 + q))) + 0.5 * (y2[None, :] / denom) * (q / (1.0 + q))
             if use_wrong:
                 vn = x_v + noise[None, :]
                 right = log_1mpu - 0.5 * ((self.kap[None, :] ** 2) / vn) - 0.5 * np.log(vn)

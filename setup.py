@@ -67,7 +67,7 @@ if os.environ.get("APSIDAL_PURE_PYTHON", "") != "1":
     ext_modules.append(
         Extension(
             "apsidal._core",
-            sources=["src/apsidal/csrc/apsidal_core.cpp"],
+            sources=["src/apsidal/csrc/apsidal_core.cpp", "src/apsidal/csrc/apsidal_insample.cpp"],
             language="c++",
             optional=True,
         )

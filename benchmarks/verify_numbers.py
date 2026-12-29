@@ -27,7 +27,7 @@ def verify_numbers(path: Path) -> None:
     text = path.read_text(encoding="utf-8")
     data = json.loads(text, parse_constant=_reject_nonfinite)
     assert data["package"] == "apsidal"
-    assert data["version"] == "0.16.0"
+    assert data["version"] == "0.17.0"
     assert data["base_version"] == "0.14.1"
     assert data["dev_odd"]["n_cases"] == 1073
     assert data["blind_even"]["n_cases"] == 1073
@@ -112,6 +112,20 @@ def verify_numbers(path: Path) -> None:
     assert v160["coloc_540_and_nulls"]["spikes_200_h4_fp"] == 0
     assert v160["coloc_540_and_nulls"]["bg8_polygenic_30_h4_fp"] == 0
     assert v160["coloc_540_and_nulls"]["role_swap_real_100_fp"] == 0
+    v17 = data["v0_17_0_insample_qtl"]
+    assert v17["parity_vs_v0160_max_diff"] == 0.0
+    assert v17["susieR_version"] == "0.14.2"
+    assert v17["qtl_p2000_50genes_apsidal"]["auprc"] > v17["qtl_p2000_50genes_susieR"]["auprc"]
+    assert v17["qtl_p2000_50genes_apsidal"]["cs_recall"] > v17["qtl_p2000_50genes_susieR"]["cs_recall"]
+    assert v17["qtl_p2000_50genes_apsidal"]["min_cs_purity"] >= 0.5
+    assert v17["qtl_nulls_150"]["perm_100"]["v0170_finemap_qtl"]["fp_cs"] == 0
+    assert v17["qtl_nulls_150"]["t3_rankint_50"]["v0170_finemap_qtl"]["fp_cs"] == 0
+    assert v17["dense_exact_ld_p600_10reps"]["K50"]["v0170_insample"]["recall"] > v17["dense_exact_ld_p600_10reps"]["K50"]["susieR_rss_L50"]["recall"]
+    assert v17["dense_exact_ld_p600_10reps"]["K50"]["v0170_insample"]["min_cs_purity"] >= 0.5
+    assert v17["inflated_nulls_100"]["var_1.6"]["v0170_insample"]["fp_cs"] == 0
+    assert v17["inflated_nulls_100"]["var_2.0"]["v0170_insample"]["fp_cs"] == 0
+    assert v17["panel_lw_1kg_50"]["nref_1000"]["v0170_panel_lw"]["null25_fp_cs"] == 0
+    assert v17["c3_sweep_max_abs_delta_auprc"] < 0.02
     print(f"Verified {path} (v{data['version']}, dev_odd={data['dev_odd']['n_cases']}, blind_even={data['blind_even']['n_cases']})")
 
 

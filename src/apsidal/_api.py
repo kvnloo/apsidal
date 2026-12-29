@@ -247,11 +247,11 @@ def _engine_dict_to_result(
 def finemap(
     z: np.ndarray | None = None,
     R: Any = None,
+    n: float | np.ndarray | None = None,
     *,
     beta: np.ndarray | None = None,
     se: np.ndarray | None = None,
     af: np.ndarray | None = None,
-    n: float | np.ndarray | None = None,
     coverage: float = 0.95,
     annotations: np.ndarray | None = None,
     prior_weights: np.ndarray | None = None,

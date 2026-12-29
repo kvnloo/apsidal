@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.17.0] - 2026-12-28
+
+### Added — Individual-Level Cis-eQTL (`finemap_qtl`), Dense In-Sample GWAS (`finemap_insample`, `K <= 127`) & Ledoit-Wolf `Panel(R)`
+- **Matrix-free cis-eQTL engine (`apsidal.finemap_qtl(X, y, covariates=...)`):** Ahead-of-time C++20/OpenMP collapsed Normal-Jeffreys sampler (plus exact pure-Python `backend="numpy"` reference twin with 0 C++ calls) with a bounded LRU cache of LD rows and purity+coverage-filtered credible sets (`real >= coverage`, `purity >= min_purity`). On 50 genes (`p = 2,000, n = 450, K = 1..4`, genotypes simulated from real 1000G EUR LD), beats real `susieR 0.14.2` (`L = 10`) on AUPRC (`0.3600` vs `0.3259`), 95% CS recall (`0.8780` vs `0.8374`, `108/123` vs `103/123`), and coverage (`0.9554` vs `0.9107`), with `0/100` permuted-expression and `0/50` Blom rank-INT $t_3$ null CS false positives (vs `1/150` for `susieR 0.14.2`), method-only runtime `0.586` s/gene against `0.454` s for `susieR` (`0.181` s/gene on nulls vs `0.266` s for `susieR`), and `p = 5,000` scaling (`0.803` s signal, `240.15` MiB peak RSS).
+- **Dense in-sample GWAS (`apsidal.finemap_insample(z, R)`) & Ledoit-Wolf (2020) `Panel(R)`:** Exact ordered-tuple slot-permutation detailed balance (`||pi P - pi||_1 <= 1e-13`), reversible-jump ISIR, DEO parallel tempering, and unified Ledoit-Wolf (2020) analytical nonlinear shrinkage (`panel_n=`). On synthetic block-AR(1) exact-LD regions (`p = 600, K = 12..50`), reaches `0.8240` (`412/500`, coverage `0.9975`, AUPRC `0.9946`, `464 TP / 1 FP` at `PIP >= 0.9`, `419.4` s/region) at `K = 50` versus `0.0080` for `v0.16.0` and `0.3560` (`173 TP`) for `susieR 0.14.2` (`L = 50`), with `0/100` false CS on real-1000G exact-LD nulls under `1.6x`/`2.0x` variance inflation (vs `6/100` for `susieR 0.14.2`). On finite same-pop panels, `Panel(R)` leads AUPRC at `n' = 1,000` (`0.2924`, `0/25` nulls) while trailing `v0.16.0` and `susieR` on recall at `n' = 500` and `n' = 1,000`.
+- **Empirical-Bayes prior learning (`apsidal.learn_insample_priors(fits)`):** Multi-class, multi-scale prior table estimation with safe pure-null guards.
+
+### Fixed & Compatibility
+- Restored backward-compatible positional `n` in `finemap(z, R, n)` (`0.0` drift vs keyword `n=`).
+- Fixed pure-Python `_PyData` per-variant `self.pv` variance scaling (`0.0` native impact).
+- Verified `0.0` bit-exact native parity vs `v0.16.0` (`4x` balanced 1t median runtime `442.07 -> 441.73` s, peak RSS `486.07 -> 485.03` MiB), `130/130` native & `126/126` pure-Python (`+4` C++ skips, zero `-k`) `pytest -W error`, `6/6` compilers+UBSan `0` warnings/`0` UB/`0.0` parity, and `0` new C3 cliffs.
+
 ## [0.16.0] - 2026-12-28
 
 ### Unified Causal-Block Fine-Mapping & Smooth $O(p)$ Chow-Liu Colocalization Engine

@@ -47,3 +47,15 @@
 
 ## 3. Retired Legacy Constants (`v0.14.1 -> v0.16.0`)
 Retiring `_finemap.py`, `_multi.py`, `_meta_n.py`, `_pairs.py`, and `_coloc.py` eliminated **25 open sensitive / heuristic constants** (IBSS ELBO convergence gates, spectral ridge floors, Schur spike ceilings, the hard `|rho| > 1e-3` sample-overlap gate, and multi-tier `m1`/outlier guards) in favor of one unified probabilistic engine with `0` sensitivity cliffs.
+
+
+## v0.17.0 `apsidal_insample.cpp` & `_insample.py` Constant Audit (`0` New Cliffs)
+
+- **Codebase totals (`v0.17.0`):** `src/apsidal/` = `15,802` LOC, Python AST numeric literals = `4,651`.
+- **Eliminated all 3 extraction-audit cliffs before merge:** (1) replaced hard `w[j] > 1e-3 * n` drop and `size > 1000` purity zeroing in `cover()` with scale-invariant `(1e-6/p)*total` and deterministic top-128+128-strided pair purity; (2) removed hard `res_ratio < 1e-3` / `panel_law[5] < 0` regime switches (explicit `panel_n=` / `Panel(R)` API); (3) unified fixed 4-scale dimensionless effect-size grid `(4, 16, 64, 256)` across `finemap_qtl` and `finemap_insample`.
+- **`0.5× / 2×` Empirical Sensitivity Sweep (10 real-1000G multi-signal loci, base AUPRC `0.23442`, CS Recall `0.6000`, CS Coverage `0.9231`):**
+  - `tol` (`0.02`: `0.01 / 0.04`): `ΔAUPRC = -0.00098 / -0.00098`, `ΔRec = +0.0000 / +0.0000` (`HARMLESS_FLAT`)
+  - `burn` (`100`: `50 / 200`): `ΔAUPRC = +0.00005 / +0.00039`, `ΔRec = +0.0500 / +0.0500` (`HARMLESS_FLAT`)
+  - `keep` (`200`: `100 / 400`): `ΔAUPRC = -0.00008 / -0.00068`, `ΔRec = +0.0000 / +0.0500` (`HARMLESS_FLAT`)
+  - `min_purity` (`0.50`: `0.25 / 0.75`): `ΔAUPRC = 0.00000 / 0.00000`, `CS n_sets = 13 -> 13 -> 10`, `CS cov = 0.9231 -> 0.9231 -> 1.0000` (monotone user-facing purity threshold, `USER_SETTING`)
+  - Note: `burn` and `keep` are flat on AUPRC (`<= 0.00068`) while shifting CS recall by 1 of 20 causals (`12 -> 13`); raising `min_purity` to `0.75` shifts recall `12 -> 10` of 20 as expected for a user-facing purity threshold. `max |ΔAUPRC| = 0.00098` -> **0 new open C3 cliffs**.

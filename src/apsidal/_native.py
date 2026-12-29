@@ -120,6 +120,16 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     if hasattr(lib, "apsidal_has_openmp"):
         lib.apsidal_has_openmp.argtypes = []
         lib.apsidal_has_openmp.restype = ctypes.c_int32
+    if hasattr(lib, "insample_run"):
+        lib.insample_run.restype = _V
+        lib.insample_run.argtypes = [
+            _N, _N, _F, _D, _D, _C, _D, _N, _D, _N, _D, _N, _D,
+            _N, _N, _N, _C, _N, _N, ctypes.c_uint64, _C, _C, _C, _N,
+            _D, _D, _D, _D, _D,
+        ]
+        lib.insample_size.argtypes = [_V, _L]
+        lib.insample_take.argtypes = [_V, _I, _I, _I, _I, _I, _F, _D, _D, _D]
+        lib.insample_free.argtypes = [_V]
     return lib
 
 
