@@ -1,6 +1,8 @@
 """Public API for APSIDAL v0.16.0 backed by the unified causal-block Chow-Liu engine."""
 from __future__ import annotations
 
+import os
+
 import math
 from collections.abc import Sequence
 from typing import Any
@@ -20,6 +22,7 @@ from ._spectral import (
     validate_optional_n,
     validate_runtime_args,
 )
+from ._pbx import PbxReader, is_pbx_source, read_pbx_expression
 from ._types import ColocResult, FineMapResult
 
 
@@ -644,14 +647,120 @@ def _coloc_result_from_raw(raw: dict[str, Any], priors_override: dict[str, float
     )
 
 
+def pbx_to_eqtl_z(
+    X: np.ndarray,
+    pbx_source: str | os.PathLike[str] | PbxReader,
+    *,
+    gene: str,
+    donor_col: str | None = None,
+    sample_ids: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    donors: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    cell_type_col: str | None = None,
+    cell_type: str | None = None,
+    cell_mask: Any = None,
+    covariates: np.ndarray | None = None,
+    covariate_cols: list[str] | tuple[str, ...] | None = None,
+    aggregate: str = "log1p_cpm",
+    rank_int: bool = False,
+) -> tuple[np.ndarray, int, dict[str, Any]]:
+    """Compute marginal OLS cis-eQTL z-scores directly from genotypes `X` + a `.pbx` single-cell file."""
+    X_a = np.asarray(X, dtype=np.float64)
+    if X_a.ndim != 2:
+        raise ValueError("X must be a 2D (n_samples, p_variants) array")
+    eff_ids = sample_ids if sample_ids is not None else donors
+    s_ids = None
+    if eff_ids is not None:
+        s_ids = [str(s) for s in eff_ids]
+        if len(s_ids) != X_a.shape[0]:
+            raise ValueError(f"sample_ids length {len(s_ids)} != X rows {X_a.shape[0]}")
+    ex = read_pbx_expression(
+        pbx_source, gene=gene, donor_col=donor_col, cell_type_col=cell_type_col,
+        cell_type=cell_type, cell_mask=cell_mask, covariate_cols=covariate_cols,
+        aggregate=aggregate, rank_int=rank_int, donors=s_ids,
+    )
+    y_a = np.asarray(ex["y"], dtype=np.float64).ravel()
+    cov_pbx = ex["covariates"]
+    if len(y_a) != X_a.shape[0]:
+        raise ValueError(f"Aligned .pbx sample count {len(y_a)} != X rows {X_a.shape[0]}")
+    fin = np.isfinite(y_a)
+    if not np.all(fin):
+        if int(np.sum(fin)) < 2:
+            raise ValueError("Fewer than 2 finite samples remain after excluding missing .pbx values")
+        X_a = X_a[fin]; y_a = y_a[fin]
+        cov_pbx = None if cov_pbx is None else cov_pbx[fin]
+        if covariates is not None:
+            c_t = np.asarray(covariates, dtype=np.float64)
+            covariates = c_t[fin] if c_t.ndim == 2 else c_t[fin, None]
+    n, p = X_a.shape
+    if n < 2:
+        raise ValueError(f"At least 2 samples are required for eQTL z-scores, got {n}")
+    cov_list = []
+    if covariates is not None:
+        c_u = np.asarray(covariates, dtype=np.float64)
+        cov_list.append(c_u[:, None] if c_u.ndim == 1 else c_u)
+    if cov_pbx is not None:
+        cov_list.append(cov_pbx)
+    Xc = X_a - X_a.mean(axis=0, keepdims=True); Xc -= Xc.mean(axis=0, keepdims=True)
+    yc = y_a - float(y_a.mean()); yc -= float(yc.mean())
+    if cov_list:
+        C_all = np.hstack(cov_list)
+        Cc = C_all - C_all.mean(axis=0, keepdims=True); Cc -= Cc.mean(axis=0, keepdims=True)
+        csd = np.sqrt(np.sum(Cc * Cc, axis=0))
+        keep_c = (csd > 0.0) & (csd > 1e-14 * np.sqrt(np.sum(C_all * C_all, axis=0)))
+        if np.any(keep_c):
+            Qr, Rr = np.linalg.qr(Cc[:, keep_c] / csd[keep_c][None, :])
+            dr = np.abs(np.diag(Rr))
+            Qc = Qr[:, dr > 1e-9 * max(float(dr.max()) if len(dr) else 1.0, 1.0)]
+            Xc = Xc - Qc @ (Qc.T @ Xc)
+            yc = yc - Qc @ (Qc.T @ yc)
+        else:
+            Qc = np.empty((n, 0))
+    else:
+        Qc = np.empty((n, 0))
+    dof = max(n - 2 - Qc.shape[1], 1)
+    x_norm0 = np.sqrt(np.sum(X_a * X_a, axis=0))
+    y_norm0 = float(np.sqrt(np.sum(y_a * y_a)))
+    sx = np.sqrt(np.sum(Xc * Xc, axis=0))
+    sy = float(np.sqrt(np.sum(yc * yc)))
+    active_x = (sx > 0.0) & (sx > 1e-14 * x_norm0)
+    if sy <= 0.0 or sy <= 1e-14 * y_norm0:
+        R_eqtl = np.zeros((p, p), dtype=np.float64)
+        np.fill_diagonal(R_eqtl, np.where(active_x, 1.0, 0.0))
+        return np.zeros(p, dtype=np.float64), int(n), {**ex, "R_eqtl": R_eqtl}
+    # Rescale unit columns before dot product so extreme scales (1e-14 or 1e+12) never under/overflow sx*sy!
+    Xn = np.where(active_x[None, :], Xc / np.where(active_x[None, :], sx[None, :], 1.0), 0.0)
+    yn = yc / sy
+    r_v = np.where(active_x, Xn.T @ yn, 0.0)
+    r_v = np.clip(r_v, -1.0 + 1e-12, 1.0 - 1e-12)
+    z_eqtl = r_v * math.sqrt(float(dof))
+    # Exact in-sample LD matrix of covariate-residualized eQTL genotypes (eliminates O(1/sqrt(n_eqtl)) LD mismatch!)
+    R_eqtl = Xn.T @ Xn
+    R_eqtl = 0.5 * (R_eqtl + R_eqtl.T)
+    np.fill_diagonal(R_eqtl, np.where(active_x, 1.0, 0.0))
+    ex = {**ex, "R_eqtl": R_eqtl}
+    return np.asarray(z_eqtl, dtype=np.float64), int(n), ex
+
+
 def coloc(
     z1: np.ndarray,
-    z2: np.ndarray,
+    z2: np.ndarray | str | os.PathLike[str] | PbxReader,
     R: Any,
     *,
     R2: Any = None,
     n1: float | np.ndarray | None = None,
     n2: float | np.ndarray | None = None,
+    X2: np.ndarray | None = None,
+    gene2: str | None = None,
+    donor_col2: str | None = None,
+    sample_ids2: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    donors2: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    cell_type_col2: str | None = None,
+    cell_type2: str | None = None,
+    cell_mask2: Any = None,
+    covariates2: np.ndarray | None = None,
+    covariate_cols2: list[str] | tuple[str, ...] | None = None,
+    aggregate2: str = "log1p_cpm",
+    rank_int2: bool = False,
     fit1: FineMapResult | None = None,
     fit2: FineMapResult | None = None,
     rho_overlap: float | None = None,
@@ -666,7 +775,23 @@ def coloc(
     """First-principles O(p) joint bivariate Bayesian colocalization."""
     _, be, nt = validate_runtime_args(device, backend, n_threads)
     z1_a = np.asarray(z1, dtype=np.float64)
-    z2_a = np.asarray(z2, dtype=np.float64)
+    pbx_meta2: dict[str, Any] | None = None
+    if is_pbx_source(z2):
+        if X2 is None or gene2 is None:
+            raise ValueError("X2 and gene2 must be provided when z2 is a .pbx source")
+        z2_a, n2_pbx, ex2 = pbx_to_eqtl_z(
+            X2, z2, gene=gene2, donor_col=donor_col2, sample_ids=sample_ids2 if sample_ids2 is not None else donors2,
+            cell_type_col=cell_type_col2, cell_type=cell_type2, cell_mask=cell_mask2,
+            covariates=covariates2, covariate_cols=covariate_cols2,
+            aggregate=aggregate2, rank_int=rank_int2,
+        )
+        pbx_meta2 = {"gene_name": ex2["gene_name"], "gene_id": ex2["gene_id"], "n_samples": int(n2_pbx)}
+        if R2 is None and "R_eqtl" in ex2:
+            R2 = ex2["R_eqtl"]
+        if n2 is None:
+            n2 = float(n2_pbx)
+    else:
+        z2_a = np.asarray(z2, dtype=np.float64)
     p = len(z1_a)
     n1_v = validate_optional_n(n1, "n1", p=p, allow_vector=True) if n1 is not None else None
     n2_v = validate_optional_n(n2, "n2", p=p, allow_vector=True) if n2 is not None else None
@@ -686,7 +811,10 @@ def coloc(
         fit1_raw=raw1, fit2_raw=raw2,
         seed=int(seed), backend=be, n_threads=nt,
     )
-    return _coloc_result_from_raw(raw)
+    res_c = _coloc_result_from_raw(raw)
+    if pbx_meta2 is not None:
+        res_c.diagnostics["pbx"] = pbx_meta2
+    return res_c
 
 
 def coloc_batch(

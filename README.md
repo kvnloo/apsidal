@@ -298,6 +298,34 @@ Order-invariant `link_genes()` (21x paired medians, 1 thread) runs 35.20 ms matr
 
 See [METHOD.md](METHOD.md) for exact equations, [CHANGELOG.md](CHANGELOG.md) for the complete tradeoff list, and [CLAIM.md](CLAIM.md) for verified contracts and split provenance.
 
+
+## Single-Cell `.pbx` Ingestion
+
+`finemap_qtl()` and `coloc()` directly ingest local or HTTP(S) Range `.pbx` v1 single-cell files with zero extra mandatory dependencies (automatically delegating to `panbiota-pbx` when installed):
+
+```python
+import apsidal
+
+# Inspect a local or remote .pbx file
+info = apsidal.pbx_summary("study.pbx")
+
+# Direct donor-pseudobulk cis-eQTL fine-mapping from .pbx + genotypes
+res = apsidal.finemap_qtl(
+    X_geno, "study.pbx",
+    gene="APOE", donor_col="donor", sample_ids=geno_donors,
+    cell_type_col="cell_type", cell_type="Microglia",
+    covariate_cols=["age", "batch"], rank_int=True,
+)
+
+# Direct single-cell eQTL -> GWAS colocalization
+col = apsidal.coloc(
+    z_gwas, "study.pbx", R_ld,
+    X2=X_geno, gene2="APOE", donor_col2="donor", sample_ids2=geno_donors,
+)
+```
+
+CLI entrypoints: `apsidal pbx-info study.pbx` and `apsidal finemap-qtl --genotypes X.npy --pbx study.pbx --gene APOE --donor-col donor`.
+
 ## License
 
 Apache-2.0. Copyright 2026 Alexander Tarashansky, OpenEvidence.

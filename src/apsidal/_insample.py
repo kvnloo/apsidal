@@ -23,6 +23,7 @@ from scipy.linalg import solve_triangular
 from scipy.linalg.lapack import dpstrf, dtrtri
 
 from ._native import get_library
+from ._pbx import PbxReader, is_pbx_source, read_pbx_expression
 from ._types import FineMapResult
 from ._spectral import validate_runtime_args
 
@@ -1117,6 +1118,17 @@ def _filter_credible_sets(
     ]
 
 
+def _pad_record_classes(rec: dict[str, Any], classes: np.ndarray | None, p: int) -> dict[str, Any]:
+    cls_all = np.zeros(p, dtype=np.int64) if classes is None else np.asarray(classes, dtype=np.int64)
+    counts = np.bincount(cls_all, minlength=len(rec["classes"])).tolist()
+    nc = len(counts)
+    mass_old = rec.get("mass", [])
+    if mass_old and len(mass_old[0]) < nc:
+        mass_pad = [list(row) + [0.0] * (nc - len(row)) for row in mass_old]
+        return {**rec, "classes": counts, "mass": mass_pad}
+    return {**rec, "classes": counts}
+
+
 def _to_finemap_result(
     p: int,
     pip: np.ndarray,
@@ -1266,7 +1278,7 @@ def _rank1_unit_noise_result(
     b_full[idx_act] = np.sum(pq_act * (v_grid[:, None] / (1.0 + v_grid[:, None])) * z_act[None, :], axis=0)
 
     signals_1: list[dict[str, Any]] = []
-    if post_p1 > 0.0 and len(idx_act) > 0:
+    if coverage > 0.0 and post_p1 > 0.0 and len(idx_act) > 0:
         w_act = pip_full[idx_act]
         ord_a = np.argsort(-w_act, kind="mergesort")
         goal = float(coverage) * post_p1
@@ -1436,8 +1448,7 @@ def finemap_insample(
         cs_filt = _filter_credible_sets(sigs_orig, float(coverage), float(min_purity))
         rec_p = out_raw["record"]
         if p_act < p:
-            cls_all = np.zeros(p, dtype=np.int64) if classes is None else np.asarray(classes, dtype=np.int64)
-            rec_p = {**rec_p, "classes": np.bincount(cls_all, minlength=len(rec_p["classes"])).tolist()}
+            rec_p = _pad_record_classes(rec_p, classes, p)
         return _to_finemap_result(
             p, pip_orig, eff_orig, cs_filt,
             engine_name="insample_panel", sigma2=float(out_raw["noise"]), sweeps=int(out_raw["sweeps"]),
@@ -1488,8 +1499,7 @@ def finemap_insample(
     cs_filt = _filter_credible_sets(sigs_orig, float(coverage), float(min_purity))
     rec_out = out_raw["record"]
     if len(idx_act) < p:
-        cls_all = np.zeros(p, dtype=np.int64) if classes is None else np.asarray(classes, dtype=np.int64)
-        rec_out = {**rec_out, "classes": np.bincount(cls_all, minlength=len(rec_out["classes"])).tolist()}
+        rec_out = _pad_record_classes(rec_out, classes, p)
     return _to_finemap_result(
         p, pip_orig, eff_orig, cs_filt,
         engine_name="insample", sigma2=noise_est, sweeps=int(out_raw["sweeps"]),
@@ -1503,11 +1513,21 @@ def finemap_insample(
 
 def finemap_qtl(
     X: np.ndarray,
-    y: np.ndarray,
+    y: np.ndarray | str | os.PathLike[str] | PbxReader,
     *,
     covariates: np.ndarray | None = None,
     removed_covariates: int = 0,
     classes: np.ndarray | None = None,
+    gene: str | None = None,
+    donor_col: str | None = None,
+    sample_ids: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    donors: list[str] | tuple[str, ...] | np.ndarray | None = None,
+    cell_type_col: str | None = None,
+    cell_type: str | None = None,
+    cell_mask: Any = None,
+    covariate_cols: list[str] | tuple[str, ...] | None = None,
+    aggregate: str = "log1p_cpm",
+    rank_int: bool = False,
     tables: dict[str, Any] | None = None,
     coverage: float = 0.95,
     min_purity: float = 0.5,
@@ -1526,7 +1546,55 @@ def finemap_qtl(
     """
     _, be, _ = validate_runtime_args(device, backend, n_threads)
     X_a = np.asarray(X, dtype=np.float64)
-    y_a = np.asarray(y, dtype=np.float64).ravel()
+    pbx_info_diag: dict[str, Any] | None = None
+    if is_pbx_source(y):
+        if gene is None:
+            raise ValueError("gene must be provided when y is a .pbx file, URL, or PbxReader")
+        eff_ids = sample_ids if sample_ids is not None else donors
+        s_ids = None
+        if eff_ids is not None:
+            s_ids = [str(s) for s in eff_ids]
+            if len(s_ids) != X_a.shape[0]:
+                raise ValueError(f"sample_ids length {len(s_ids)} != X rows {X_a.shape[0]}")
+        # Pass donors=s_ids directly so Blom rank-INT & categorical covariates compute strictly over genotyped samples!
+        pbx_ex = read_pbx_expression(
+            y, gene=gene, donor_col=donor_col, cell_type_col=cell_type_col,
+            cell_type=cell_type, cell_mask=cell_mask, covariate_cols=covariate_cols,
+            aggregate=aggregate, rank_int=rank_int, donors=s_ids,
+        )
+        y_a = np.asarray(pbx_ex["y"], dtype=np.float64).ravel()
+        pbx_cov = pbx_ex["covariates"]
+        n_cells_al = np.asarray(pbx_ex["n_cells_per_sample"], dtype=np.int64)
+        if not np.all(np.isfinite(y_a)):
+            fin = np.isfinite(y_a)
+            if int(np.sum(fin)) < 2:
+                raise ValueError("Fewer than 2 finite samples remain after excluding missing .pbx values")
+            X_a = X_a[fin]
+            y_a = y_a[fin]
+            n_cells_al = n_cells_al[fin]
+            if pbx_cov is not None:
+                pbx_cov = pbx_cov[fin]
+            if covariates is not None:
+                cov_tmp = np.asarray(covariates, dtype=np.float64)
+                covariates = cov_tmp[fin] if cov_tmp.ndim == 2 else cov_tmp[fin, None]
+        if pbx_cov is not None:
+            if covariates is None:
+                covariates = pbx_cov
+            else:
+                cov_u = np.asarray(covariates, dtype=np.float64)
+                if cov_u.ndim == 1:
+                    cov_u = cov_u[:, None]
+                covariates = np.hstack([cov_u, pbx_cov])
+        pbx_info_diag = {
+            "gene_name": pbx_ex["gene_name"],
+            "gene_id": pbx_ex["gene_id"],
+            "gene_index": int(pbx_ex["gene_index"]),
+            "covariate_names": list(pbx_ex["covariate_names"]),
+            "n_samples": int(len(y_a)),
+            "n_cells_total": int(np.sum(n_cells_al)),
+        }
+    else:
+        y_a = np.asarray(y, dtype=np.float64).ravel()
     if X_a.ndim != 2:
         raise ValueError(f"X must be 2D (n_samples, n_variants), got shape {X_a.shape}")
     n, p0 = X_a.shape
@@ -1554,7 +1622,7 @@ def finemap_qtl(
         cov_c = cov_a - cov_a.mean(axis=0, keepdims=True)
         cov_c -= cov_c.mean(axis=0, keepdims=True)
         c_sd = np.sqrt(np.sum(cov_c * cov_c, axis=0))
-        keep_c = c_sd > 1e-12 * np.maximum(np.sqrt(np.sum(cov_a * cov_a, axis=0)), 1.0)
+        keep_c = (c_sd > 0.0) & (c_sd > 1e-14 * np.sqrt(np.sum(cov_a * cov_a, axis=0)))
         if np.any(keep_c):
             cov_u = cov_c[:, keep_c] / c_sd[keep_c][None, :]
             Q_raw, r_qr = np.linalg.qr(cov_u)
@@ -1612,7 +1680,9 @@ def finemap_qtl(
         converged=bool(out_raw["error"] <= tol),
         diag_extra={
             "dof": int(N_dof), "signals": out_raw["signals"], "number": out_raw["number"].tolist(),
-            "pip_se": float(out_raw["error"]), "record": out_raw["record"],
+            "pip_se": float(out_raw["error"]),
+            "record": _pad_record_classes(out_raw["record"], classes, p0) if len(use) < p0 else out_raw["record"],
+            **({"pbx": pbx_info_diag} if pbx_info_diag is not None else {}),
         },
     )
 

@@ -695,9 +695,16 @@ class Signals:
     def _report(self, l: int, a: np.ndarray, total: float, level: float) -> tuple[dict[str, Any], np.ndarray]:
         C = self._set(a, level)
         o = self.order[C]
-        # Canonical permutation-invariant lead within any exchangeable sym_group:
-        sym_m = np.flatnonzero(self.sym_group == self.sym_group[l])
-        lead_orig = int(np.min(self.order[sym_m]))
+        # Canonical permutation-invariant lead guaranteed inside C (fixes closest-draw residual lead drift):
+        c_set = {int(c) for c in C}
+        if int(l) in c_set:
+            sym_m = [int(c) for c in np.flatnonzero(self.sym_group == self.sym_group[l]) if int(c) in c_set]
+        else:
+            best_a = max(float(a[c]) for c in c_set)
+            top_c = [c for c in c_set if best_a - float(a[c]) <= 1e-12]
+            ref_c = min(top_c, key=lambda c: int(self.order[c]))
+            sym_m = [c for c in c_set if self.sym_group[c] == self.sym_group[ref_c]]
+        lead_orig = int(min(self.order[c] for c in sym_m))
         purity = 1.0 if len(o) == 1 else max(float(np.abs(R.block(o)).min()) for R in self.refs)
         return {
             "indices": sorted(int(x) for x in o),
@@ -2524,7 +2531,10 @@ def finemap_engine(
         if infos_in is not None:
             k_list = [infos_in[d] * f_scales[d] for d in range(nD)]
         elif all(x is not None for x in sizes):
-            k_list = [np.full(p, float(np.nanmax(x)), dtype=np.float64) for x in sizes]
+            k_list = [
+                np.full(p, float(np.nanmax(x[~gone[d]])) if (np.ndim(x) > 0 and np.any(~gone[d])) else (float(x) if np.ndim(x) == 0 else 1.0), dtype=np.float64)
+                for d, x in enumerate(sizes)
+            ]
         else:
             k_list = [np.ones(p, dtype=np.float64) for _ in range(nD)]
         ok_k = [np.isfinite(k) & (k > 0.0) for k in k_list]

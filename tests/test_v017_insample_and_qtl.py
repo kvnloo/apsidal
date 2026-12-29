@@ -529,3 +529,68 @@ def test_coverage_zero_cpp_numpy_parity_and_pydata_pv_zero_warning_free():
         )
         lbf0 = pd5.single_signal_lbf()
         assert lbf0[2] == -1e300 and np.all(np.isfinite(lbf0))
+
+
+def test_signals_report_lead_always_inside_credible_set_and_perm_invariant():
+    """Signals._report() must always place cs['lead'] inside cs['indices'] even on closest-draw reassignment."""
+    from apsidal._engine import Reference, Signals
+
+    R = np.array([
+        [1.0, 0.2, 0.1, 0.1],
+        [0.2, 1.0, 0.85, 0.85],
+        [0.1, 0.85, 1.0, 0.99999],
+        [0.1, 0.85, 0.99999, 1.0],
+    ], dtype=np.float64)
+    sig = Signals([Reference(R)], np.arange(4, dtype=np.int32),
+                  dup_group=np.array([0, 1, 2, 2], dtype=np.int32),
+                  sym_group=np.array([0, 1, 2, 2], dtype=np.int32))
+    cs, _ = sig._report(0, np.array([0.0, 0.01, 0.495, 0.495]), 1.0, 0.95)
+    assert cs["lead"] in cs["indices"] and cs["indices"] == [2, 3] and cs["lead"] == 2
+
+
+def test_multi_ancestry_k_list_ignores_masked_n_entries():
+    """Masked (NaN z) entries in n_list must have 0.0 effect on multi-ancestry finemap_multi_ancestry()."""
+    rng = np.random.default_rng(7171)
+    p = 25
+    R = 0.7 ** np.abs(np.subtract.outer(np.arange(p), np.arange(p)))
+    L = np.linalg.cholesky(R)
+    z1 = 6.5 * R[:, 12] + L @ rng.standard_normal(p)
+    z2 = 5.5 * R[:, 12] + L @ rng.standard_normal(p)
+    z2[0] = np.nan
+    n1 = np.full(p, 10000.0)
+    n2_a = np.full(p, 10000.0)
+    n2_b = np.full(p, 10000.0); n2_b[0] = 500000.0
+    ra = apsidal.finemap_multi_ancestry([z1, z2], [R, R], n_list=[n1, n2_a], seed=5)
+    rb = apsidal.finemap_multi_ancestry([z1, z2], [R, R], n_list=[n1, n2_b], seed=5)
+    assert float(np.max(np.abs(ra.pip - rb.pip))) == 0.0
+
+
+def test_qtl_keep_c_extreme_shift_tiny_scale_and_insample_monomorphic_max_class_and_p1_cov0():
+    """Lock keep_c (1e-14), monomorphic highest class ID in learn_insample_priors, and p=1 cov=0."""
+    rng = np.random.default_rng(202612)
+    n, p = 300, 50
+    R = 0.75 ** np.abs(np.subtract.outer(np.arange(p), np.arange(p)))
+    X = rng.standard_normal((n, p)) @ np.linalg.cholesky(R).T
+    C = np.column_stack([rng.standard_normal(n), 0.4 * rng.standard_normal(n), rng.integers(0, 2, size=n).astype(float)])
+    y = 0.8 * X[:, 10] - 0.75 * X[:, 35] + 1.5 * C[:, 0] + 1.2 * C[:, 1] + 2.0 * C[:, 2] + rng.standard_normal(n)
+    base = apsidal.finemap_qtl(X, y, covariates=C, seed=7)
+    C_sh = C.copy(); C_sh[:, 0] += 1e12; C_sh[:, 1] += 1e12; C_sh[:, 2] += 5e11
+    r_sh = apsidal.finemap_qtl(X, y, covariates=C_sh, seed=7)
+    r_tiny = apsidal.finemap_qtl(X, y, covariates=C * 1e-13, seed=7)
+    assert base.diagnostics["dof"] == r_sh.diagnostics["dof"] == r_tiny.diagnostics["dof"] == 296
+    assert float(np.max(np.abs(base.pip - r_tiny.pip))) == 0.0
+    assert float(np.max(np.abs(base.pip - r_sh.pip))) < 0.02
+
+    R20 = 0.8 ** np.abs(np.subtract.outer(np.arange(20), np.arange(20)))
+    R21 = np.zeros((21, 21)); R21[:20, :20] = R20
+    z21 = np.r_[7.0 * R20[:, 5] + np.linalg.cholesky(R20) @ rng.standard_normal(20), 0.0]
+    cls21 = np.zeros(21, dtype=np.int64); cls21[20] = 2
+    for kw in ({}, {"panel_n": 500}):
+        fit = apsidal.finemap_insample(z21, R21, classes=cls21, seed=3, **kw)
+        rec = fit.diagnostics["record"]
+        assert len(rec["classes"]) == 3 and len(rec["mass"][0]) == 3
+        pri = apsidal.learn_insample_priors([fit])
+        assert isinstance(pri, dict)
+
+    r_p1 = apsidal.finemap_insample(np.array([50.0]), np.array([[1.0]]), coverage=0.0)
+    assert len(r_p1.credible_sets) == 0

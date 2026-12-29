@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.17.1] - 2026-12-28
+
+### Added
+- **Zero-dependency `.pbx` v1 single-cell ingestion (`apsidal._pbx`, `apsidal._cli`):** Direct local and HTTP(S) Range `.pbx` reading (`PbxReader`, `PbxError`, `pbx_summary`, `read_pbx_expression`, `pbx_to_eqtl_z`) supporting `finemap_qtl(X, pbx_path, gene=...)`, `coloc(z_gwas, pbx_path, R, X2=..., gene2=...)`, and the `apsidal` CLI (`apsidal pbx-info`, `apsidal finemap-qtl --pbx`). Delegates to `panbiota-pbx` / `panbiota-atlas` when installed with zero new mandatory dependencies; strips held-back legacy trajectory blocks, preserves exact float64 fractional EM counts and proteomics missing `NaN`s, enforces name/ID-only gene lookup, and supports `pbx-manifest/v1` `cell_mask` filtering and `meta["coordinates"]`.
+
+### Fixed
+- **Multi-ancestry `Signals._report()` lead containment & masked `n_list` isolation:** Guaranteed `cs["lead"] in cs["indices"]` after closest-draw residual reassignment with variant-permutation invariance, and restricted `finemap_engine()` `k_list` max sample size strictly to observed (`~gone[d]`) variants so masked `NaN`-`z` entries never leak into `know[d]`.
+- **In-sample & QTL numerical edge polish:** Tightened `finemap_qtl()` covariate retention to `1e-14 * ||C_j||_2` (eliminating false covariate drops at `+1e12` shifts and `1e-13` scales), padded `record["mass"]` rows when the highest `classes` ID occurs exclusively on monomorphic `diag(R) == 0` SNPs so `learn_insample_priors()` never raises a shape error, and aligned `p == 1, coverage=0.0` with `p >= 2` (`0` credible sets).
+
 ## [0.17.0] - 2026-12-28
 
 ### Added — Individual-Level Cis-eQTL (`finemap_qtl`), Dense In-Sample GWAS (`finemap_insample`, `K <= 127`) & Ledoit-Wolf `Panel(R)`
